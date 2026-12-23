@@ -57,6 +57,6 @@ Sem `MP_ACCESS_TOKEN`, a recarga usa a **chave Pix do dono**, cadastrada em Admi
 - Teste uma recarga de R$ 5,00 e confira, no app do banco, o nome do recebedor mostrado antes de pagar.
 
 ## Pacotes MIX digitais (entrega manual)
-A página **Pacotes MIX** lista os produtos disponíveis para compra com o saldo. Em Admin → Produtos, o tipo **Pacote MIX digital (entrega manual)** cria um pacote sem código de emissor: a compra segue o mesmo fluxo da Unidade (pedido *Aguardando entrega* em Gerenciar pedidos → o admin insere o conteúdo e confirma a entrega → o cliente é avisado e vê o conteúdo em Minhas compras; cancelar reembolsa).
+A página **Pacotes MIX** lista os produtos disponíveis para compra com o saldo. Em Admin → Produtos, o tipo **Pacote MIX** (padrão do formulário) cria um pacote sem código de emissor (a coluna *aparece em* mostra onde cada produto está; Unidade e Pacote MIX podem trocar de página pela edição): a compra segue o mesmo fluxo da Unidade (pedido *Aguardando entrega* em Gerenciar pedidos → o admin insere o conteúdo e confirma a entrega → o cliente é avisado e vê o conteúdo em Minhas compras; cancelar reembolsa).
 - **Cartões continuam só pelo emissor autorizado**: produtos do tipo *Pacote MIX (cartão)* só aparecem para o cliente quando `CARD_ISSUER_URL`/`CARD_ISSUER_KEY` estão configurados e nunca passam pela entrega manual (`POST /api/orders` os recusa).
-- Pacote digital não pode anunciar cartão bancário, limite ou credencial financeira (o cadastro recusa), e a entrega recusa número de cartão (Luhn).
+- Produto de entrega manual (Unidade ou Pacote MIX) não pode anunciar cartão bancário, limite ou credencial financeira (o cadastro recusa), e a entrega recusa número de cartão (Luhn).

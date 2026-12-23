@@ -349,14 +349,14 @@ export function createApp({ db, config }) {
     await audit(db, c.user.id, 'admin.user_update', { id, ...b }, c.ip); return { ok: true };
   });
   const BRANDS = ['Visa', 'Mastercard', 'Elo', 'American Express', 'Hipercard'];
-  // Pacote digital (entrega manual) é só para produto digital: anúncio de cartão bancário, limite ou credencial financeira é recusado. Cartão só pelo emissor autorizado.
+  // Produto de entrega manual (Unidade e Pacote MIX digital) é só para produto digital: anúncio de cartão bancário, limite ou credencial financeira é recusado. Cartão só pelo emissor autorizado.
   const CARD_AD = /mastercard|master card|amex|american express|hipercard|diners|\b(?:visa|elo)\s+(?:classic|gold|platinum|black|infinite|signature|nacional|internacional|virtual|pr[eé]-?pago)|cart[aã]o[^.]{0,40}limite|limite[^.]{0,40}cart[aã]o|\b(?:cvv2?|cvc|bin)\b/i;
   const prod = (b) => {
     if (!['unit', 'mix'].includes(b.kind)) throw new HttpError(400, 'kind inválido');
     const pack = b.kind === 'mix' && b.manual === true, card = b.kind === 'mix' && !pack; // pack = pacote digital (sem código de emissor): compra com saldo e entrega manual
     const name = str(b.name, 2, 120, 'Nome'), desc = String(b.description ?? '').slice(0, 500), det = String(b.details ?? '').slice(0, 4000);
     if (cardLike(`${name} ${desc} ${det}`)) throw new HttpError(400, 'O catálogo não aceita números de cartão');
-    if (pack && CARD_AD.test(`${name} ${desc} ${det}`)) throw new HttpError(400, 'Pacote digital não pode anunciar cartão bancário, limite ou credencial financeira. Cartões só pelo emissor autorizado.');
+    if (!card && CARD_AD.test(`${name} ${desc} ${det}`)) throw new HttpError(400, 'Produto de entrega manual não pode anunciar cartão bancário, limite ou credencial financeira. Cartões só pelo emissor autorizado.');
     if (card && !BRANDS.includes(b.brand)) throw new HttpError(400, 'Bandeira inválida');
     if (card && !['virtual', 'prepaid'].includes(b.card_type)) throw new HttpError(400, 'Tipo de cartão inválido');
     return [b.kind, name, desc, det, int(b.price_cents, 1, 1e9, 'Preço'), b.stock === null || b.stock === undefined || b.stock === '' ? null : int(b.stock, 0, 1e9, 'Estoque'), b.active === false ? 0 : 1,
@@ -367,8 +367,9 @@ export function createApp({ db, config }) {
     const r = await db.get('INSERT INTO products(kind,name,description,details,price_cents,stock,active,brand,category,card_type,issuer_product) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id', prod(c.body));
     await audit(db, c.user.id, 'admin.product_create', { id: r.id }, c.ip); return { id: r.id };
   });
-  A('PUT', '/api/admin/products/:id', async (c) => { // o tipo (unit/mix) não muda depois de criado
-    const r = await db.run('UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=?,brand=?,category=?,card_type=?,issuer_product=? WHERE id=? AND kind=? AND deleted=0', [...prod(c.body), c.params.id, c.body.kind]);
+  A('PUT', '/api/admin/products/:id', async (c) => { // Unidade e Pacote MIX digital trocam de página; cartão (emissor) nunca vira entrega manual, nem o contrário
+    const v = prod(c.body);
+    const r = await db.run(`UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=?,brand=?,category=?,card_type=?,issuer_product=? WHERE id=? AND deleted=0 AND issuer_product${v[10] ? "<>''" : "=''"}`, [...v, c.params.id]);
     if (r.changes !== 1) throw new HttpError(404, 'Produto não encontrado');
     await audit(db, c.user.id, 'admin.product_update', { id: c.params.id }, c.ip); return { ok: true };
   });
