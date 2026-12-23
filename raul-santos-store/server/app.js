@@ -266,20 +266,14 @@ export function createApp({ db, config }) {
     if (!d) throw new HttpError(404, 'Depósito não encontrado');
     return reconcile(d);
   });
-  // Pix direto: o cliente informa o "ID da transação" (E2E) do comprovante. Isso NÃO credita: só coloca a recarga em análise para o admin conferir no banco.
-  R('POST', '/api/deposits/:id/proof', true, (c) => {
-    const code = String(c.body.code ?? '').replace(/\s/g, '').toUpperCase();
-    if (!/^E[0-9A-Z]{31}$/.test(code)) throw new HttpError(400, 'Código inválido. Copie o "ID da transação" do comprovante (32 caracteres, começa com E).');
-    return db.tx(async (t) => {
-      const d = await t.get('SELECT * FROM deposits WHERE id=? AND user_id=? FOR UPDATE', [Number(c.params.id), c.user.id]);
-      if (!d) throw new HttpError(404, 'Depósito não encontrado');
-      if (d.provider !== 'pix_direto' || d.status !== 'pending') throw new HttpError(409, 'Esta recarga não aceita comprovante');
-      try { await t.run("UPDATE deposits SET provider_ref=?,status='review' WHERE id=?", [code, d.id]); }
-      catch (e) { throw e.code === '23505' ? new HttpError(409, 'Este código de transação já foi usado em outra recarga') : e; } // provider_ref é UNIQUE: o mesmo comprovante não vale duas vezes
-      await audit(t, c.user.id, 'deposit.proof', { id: d.id, code }, c.ip);
-      return t.get('SELECT * FROM deposits WHERE id=?', [d.id]);
-    });
-  });
+  // Pix direto: "Já paguei" só avisa o admin (a recarga vai para análise). NUNCA credita: quem credita é o admin, depois de conferir o Pix no banco.
+  R('POST', '/api/deposits/:id/paid', true, (c) => db.tx(async (t) => {
+    const d = await t.get('SELECT * FROM deposits WHERE id=? AND user_id=? FOR UPDATE', [Number(c.params.id), c.user.id]);
+    if (!d) throw new HttpError(404, 'Depósito não encontrado');
+    if (d.provider !== 'pix_direto' || !['pending', 'review'].includes(d.status)) throw new HttpError(409, 'Esta recarga não aceita aviso de pagamento');
+    if (d.status === 'pending') { await t.run("UPDATE deposits SET status='review' WHERE id=?", [d.id]); await audit(t, c.user.id, 'deposit.paid_claim', { id: d.id }, c.ip); }
+    return t.get('SELECT * FROM deposits WHERE id=?', [d.id]);
+  }));
   R('POST', '/api/webhooks/mercadopago', false, async (c) => {
     if (!pay.enabled) throw new HttpError(503, 'Não configurado');
     const topic = c.url.searchParams.get('type') || c.url.searchParams.get('topic') || c.body?.type;
@@ -398,7 +392,7 @@ export function createApp({ db, config }) {
     if (!(await lease(id, 0))) throw new HttpError(409, 'Pedido não está em andamento');
     await safeFulfil(id); await audit(db, c.user.id, 'admin.order_retry', { id }, c.ip); return cardOrder(id);
   });
-  A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.provider,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
+  A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.provider,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email,u.name FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
   // Pix direto: o admin confere o recebimento no app do banco e confirma (credita uma única vez, via ledger) ou recusa.
   A('PATCH', '/api/admin/deposits/:id', (c) => db.tx(async (t) => {
     const st = c.body.status; if (!['confirmed', 'failed'].includes(st)) throw new HttpError(400, 'Status inválido');
