@@ -435,5 +435,14 @@ test('Pacote MIX digital: aparece sem emissor, compra com saldo, entrega manual 
   assert.equal((await admin.call('PATCH', '/admin/orders/' + o.id, { status: 'completed', note: 'Acesse https://exemplo.com/aulas com o código ESTUDO-7788' })).status, 200);
   const mine = (await u.call('GET', '/orders?kind=unit')).data.find((x) => x.id === o.id); assert.equal(mine.status, 'completed'); assert.match(mine.admin_note, /ESTUDO-7788/); assert.equal(mine.pack, true, 'a página MIX reconhece o pacote no histórico');
   assert.ok((await u.call('GET', '/notifications')).data.some((n) => /entregue/.test(n.title))); assert.equal(await bal(u), 2000);
+  // o admin move o produto entre Unidade e Pacotes MIX; cartão e entrega manual não se misturam; unidade também recusa anúncio de cartão
+  const at = async (k) => (await u.call('GET', '/products?kind=' + k)).data.some((x) => x.id === pid);
+  assert.equal(await at('mix'), true); assert.equal(await at('unit'), false);
+  assert.equal((await admin.call('PUT', '/admin/products/' + pid, { ...pk, kind: 'unit', manual: false })).status, 200); assert.equal(await at('unit'), true); assert.equal(await at('mix'), false);
+  assert.equal((await admin.call('PUT', '/admin/products/' + pid, pk)).status, 200); assert.equal(await at('mix'), true); assert.equal(await at('unit'), false);
+  assert.equal((await admin.call('PUT', '/admin/products/' + pid, card())).status, 404, 'produto de entrega manual não vira cartão');
+  assert.equal((await admin.call('PUT', '/admin/products/' + cid, pk)).status, 404, 'cartão não vira entrega manual');
+  assert.equal((await admin.call('PUT', '/admin/products/' + pid, { ...pk, kind: 'unit', manual: false, description: 'Cartão Visa Gold com limite' })).status, 400);
+  assert.equal((await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Black Mastercard', price_cents: 100 })).status, 400);
   } finally { off.close(); }
 });
