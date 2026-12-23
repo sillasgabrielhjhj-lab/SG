@@ -7,17 +7,24 @@ import { requireUser } from "@/server/auth/guards";
 import { enforceRateLimit } from "@/server/security/rate-limit";
 import { db } from "@/server/db";
 import { notFound } from "@/server/errors";
-import { getPaymentGateway } from "@/server/providers/payments";
+import { tryGatewayByName } from "@/server/providers/payments";
+import { getClientIp, getUserAgent } from "@/server/security/request";
 import { checkoutIdSchema, checkoutInputSchema } from "@/features/checkout/schemas";
 import { buildCheckoutQuote, cancelPendingCheckout, createCheckout, retryPayment } from "@/features/checkout/service";
 import { reconcilePayment } from "@/features/payments/service";
 import { quoteForLines } from "@/features/shipping/service";
 import { priceLines } from "@/features/cart/pricing.server";
 
+/** Dados do navegador do comprador para a cobrança com cartão (o processador exige IP e agente). */
+async function buyerDevice() {
+  const ip = await getClientIp();
+  return { ip: ip === "unknown" ? null : ip, userAgent: await getUserAgent() };
+}
+
 export const createCheckoutAction = createAction(checkoutInputSchema, async (input) => {
   const user = await requireUser();
   await enforceRateLimit(`checkout:${user.id}`, 10, 10 * 60);
-  const result = await createCheckout(user.id, input);
+  const result = await createCheckout(user.id, input, await buyerDevice());
   revalidatePath("/carrinho");
   revalidatePath("/minha-conta/pedidos");
   return ok(result, "Pedido criado!");
@@ -78,7 +85,7 @@ export const retryPaymentAction = createAction(
   async ({ checkoutId, ...input }) => {
     const user = await requireUser();
     await enforceRateLimit(`retry-pay:${user.id}`, 10, 10 * 60);
-    const result = await retryPayment(user.id, checkoutId, input);
+    const result = await retryPayment(user.id, checkoutId, input, await buyerDevice());
     revalidatePath(`/checkout/pagamento/${checkoutId}`);
     return ok(result);
   },
@@ -121,8 +128,8 @@ export const getPaymentClientActionAction = createAction(checkoutIdSchema, async
   });
   if (!checkout) throw notFound("Compra não encontrada.");
   const latest = checkout.payments[0];
-  const gateway = getPaymentGateway();
-  if (checkout.status !== "PENDING_PAYMENT" || latest?.status !== "PENDING" || !latest.providerPaymentId || latest.provider !== gateway.name || !gateway.getClientAction) return ok(null);
+  const gateway = latest ? tryGatewayByName(latest.provider) : null;
+  if (!gateway || checkout.status !== "PENDING_PAYMENT" || latest?.status !== "PENDING" || !latest.providerPaymentId || !gateway.getClientAction) return ok(null);
   return ok(await gateway.getClientAction(latest.providerPaymentId));
 }, "checkout.payment_action");
 

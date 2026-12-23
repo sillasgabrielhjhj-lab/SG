@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CheckCircle2, CreditCard, FlaskConical, Lock, XCircle } from "lucide-react";
 import type { Stripe, StripeElements, StripePaymentElement } from "@stripe/stripe-js";
 import { cn } from "@/lib/utils";
@@ -18,6 +18,8 @@ export type CardTokenResult = { token: string; paymentMethodId?: string; issuerI
  *    NEXT_PUBLIC_MERCADOPAGO_PUBLIC_KEY e liberação do domínio do SDK na CSP).
  *  - gateway "stripe": Payment Element oficial (iframe da Stripe) gera um
  *    PaymentMethod (pm_...); requer STRIPE_PUBLISHABLE_KEY (publicKey).
+ *  - gateway "syncpayments": iFrame oficial da SyncPay gera um token de uso único
+ *    (card_token.); requer SYNCPAY_PUBLIC_KEY (publicKey).
  */
 export function CardTokenizer({ gateway, publicKey, amountCents, onToken }: { gateway: string; publicKey?: string | null; amountCents: number; onToken: (t: CardTokenResult | null) => void }) {
   if (gateway === "dev") return <DevCardSelector onToken={onToken} />;
@@ -26,7 +28,119 @@ export function CardTokenizer({ gateway, publicKey, amountCents, onToken }: { ga
     if (!publicKey) return <Alert tone="warning" title="Cartão indisponível">Configure STRIPE_PUBLISHABLE_KEY para habilitar o formulário seguro de cartão.</Alert>;
     return <StripeCardForm publicKey={publicKey} amountCents={amountCents} onToken={onToken} />;
   }
+  if (gateway === "syncpayments") {
+    if (!publicKey) return <Alert tone="warning" title="Cartão indisponível">Configure SYNCPAY_PUBLIC_KEY para habilitar o formulário seguro de cartão.</Alert>;
+    return <SyncpayCardForm publicKey={publicKey} amountCents={amountCents} onToken={onToken} />;
+  }
   return <Alert tone="warning">Pagamento com cartão indisponível neste gateway.</Alert>;
+}
+
+/** Origem do iFrame de cartão da SyncPay: só as mensagens desta origem são aceitas. */
+const SYNCPAY_IFRAME_ORIGIN = "https://app.syncpayments.com.br";
+
+/** A origem da página não muda durante a visita: não há o que assinar. */
+const subscribeNever = () => () => undefined;
+const readOrigin = () => window.location.origin;
+
+/** Mensagens de erro do iFrame (campo `code`) traduzidas para o comprador. */
+const SYNCPAY_ERRORS: Record<string, string> = {
+  tokenize_failed: "Não foi possível validar o cartão. Confira os dados e tente novamente.",
+  apple_pay_unavailable: "O Apple Pay não abriu neste aparelho. Use o cartão.",
+  config_unavailable: "O formulário de cartão não carregou. Recarregue a página ou pague com PIX.",
+};
+
+/**
+ * Formulário de cartão da SyncPay (iFrame oficial). O número do cartão fica no
+ * iFrame; a página recebe só o token de uso único (card_token.), que o servidor
+ * usa para cobrar. O token vale para o valor exibido: se o total muda, o
+ * formulário é recarregado e o token anterior é descartado.
+ */
+function SyncpayCardForm({ publicKey, amountCents, onToken }: { publicKey: string; amountCents: number; onToken: (t: CardTokenResult | null) => void }) {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const onTokenRef = useRef(onToken);
+  const shownAmount = useRef(amountCents);
+  // parent_origin deve ser exatamente a origem desta página: lida só no navegador (null na renderização do servidor).
+  const origin = useSyncExternalStore(subscribeNever, readOrigin, () => null);
+  const [height, setHeight] = useState(440);
+  const [attempt, setAttempt] = useState(0);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onTokenRef.current = onToken;
+  }, [onToken]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const frame = frameRef.current;
+      if (event.origin !== SYNCPAY_IFRAME_ORIGIN || !frame || event.source !== frame.contentWindow) return;
+      const data = event.data as { source?: unknown; type?: unknown; height?: unknown; token?: unknown; method?: unknown; brand?: unknown; last4?: unknown; code?: unknown } | null;
+      if (!data || typeof data !== "object" || data.source !== "syncpay-embed") return;
+      if (data.type === "resize" && typeof data.height === "number" && Number.isFinite(data.height)) {
+        setHeight(Math.min(Math.max(Math.round(data.height), 240), 900));
+      } else if (data.type === "token" && typeof data.token === "string") {
+        const label = data.method === "apple_pay" ? "Apple Pay" : `${typeof data.brand === "string" ? data.brand : "Cartão"} final ${typeof data.last4 === "string" ? data.last4 : ""}`.trim();
+        setError(null);
+        setSaved(label);
+        onTokenRef.current({ token: data.token, label });
+      } else if (data.type === "error") {
+        setError(SYNCPAY_ERRORS[typeof data.code === "string" ? data.code : ""] ?? "Não foi possível concluir com este cartão. Tente novamente.");
+        onTokenRef.current(null);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  // Valor mudou (frete, cupom): o token anterior vale para outro total. O iFrame é recarregado pela chave.
+  useEffect(() => {
+    if (shownAmount.current === amountCents) return;
+    shownAmount.current = amountCents;
+    setSaved(null);
+    setError(null);
+    onTokenRef.current(null);
+  }, [amountCents]);
+
+  if (!origin) return <div className="min-h-[440px]" aria-busy="true" />;
+  const src = `${SYNCPAY_IFRAME_ORIGIN}/embed/${encodeURIComponent(publicKey)}?${new URLSearchParams({ amount: String(amountCents), parent_origin: origin }).toString()}`;
+
+  return (
+    <div className="flex flex-col gap-3">
+      {saved ? (
+        <div className="flex flex-col items-start gap-2 rounded-card border border-line bg-surface p-3">
+          <p className="flex items-center gap-1.5 text-sm font-semibold text-success-700" role="status">
+            <CheckCircle2 className="size-4" aria-hidden /> {saved} confirmado. Para trocar, use outro cartão.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setSaved(null);
+              setError(null);
+              setAttempt((n) => n + 1);
+              onTokenRef.current(null);
+            }}
+          >
+            Usar outro cartão
+          </Button>
+        </div>
+      ) : (
+        <iframe
+          key={`${amountCents}-${attempt}`}
+          ref={frameRef}
+          id="syncpay-embed"
+          title="Formulário seguro de cartão da SyncPay"
+          src={src}
+          allow="payment"
+          style={{ width: "100%", height, border: 0 }}
+        />
+      )}
+      {error ? <Alert tone="danger">{error}</Alert> : null}
+      <p className="flex items-center gap-1.5 text-xs text-fg-muted">
+        <Lock className="size-3.5" aria-hidden /> Dados do cartão enviados direto para a SyncPay. A Mercatto não recebe nem guarda o número do cartão.
+      </p>
+    </div>
+  );
 }
 
 /** Valor mínimo aceito pela Stripe em BRL (R$ 0,50) — usado só na exibição do formulário. */

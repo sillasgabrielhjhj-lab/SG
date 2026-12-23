@@ -8,8 +8,19 @@
  *    disparando o MESMO fluxo de webhook assinado usado em produção.
  *  - "mercadopago": integração real via API REST (requer credenciais).
  *  - "stripe": integração real via API REST (PaymentIntents: PIX e cartão).
+ *  - "syncpayments": integração real via API de parceiro (PIX e cartão por
+ *    iFrame; somente à vista por enquanto).
  */
 export type PaymentMethodCode = "PIX" | "CREDIT_CARD";
+
+/** Dados do navegador do comprador, exigidos por alguns processadores na cobrança com cartão. */
+export type BuyerDevice = {
+  /** IP do comprador (cabeçalho repassado pela hospedagem). */
+  ip: string;
+  userAgent: string | null;
+  /** Página HTTPS em que a compra foi feita. */
+  pageUrl: string;
+};
 
 export type CreatePaymentInput = {
   /** Chave idempotente (mesma chave => mesmo pagamento no gateway). */
@@ -32,6 +43,8 @@ export type CreatePaymentInput = {
    */
   paymentMethodId?: string | null;
   issuerId?: string | null;
+  /** Dados do navegador do comprador (cartão, quando o processador exige). */
+  device?: BuyerDevice | null;
   expiresAt: Date;
   notificationUrl: string;
 };
@@ -39,7 +52,12 @@ export type CreatePaymentInput = {
 export type GatewayPaymentStatus = "PENDING" | "AUTHORIZED" | "PAID" | "FAILED" | "CANCELLED" | "EXPIRED" | "REFUNDED" | "PARTIALLY_REFUNDED";
 
 export type CreatePaymentResult = {
-  providerPaymentId: string;
+  /**
+   * Id no provedor. `null` = resultado desconhecido: a cobrança pode ter sido feita
+   * sem o provedor devolver a referência. A tentativa fica pendente até o webhook
+   * confirmar, e não pode ser repetida enquanto isso.
+   */
+  providerPaymentId: string | null;
   status: GatewayPaymentStatus;
   pix?: { qrCode: string; qrCodeImageDataUrl: string; expiresAt: Date };
   card?: { brand: string | null; last4: string | null };
@@ -89,6 +107,12 @@ export interface PaymentGateway {
   readonly supportsMethods: PaymentMethodCode[];
   /** Menor valor que o processador aceita cobrar (centavos); abaixo disso o checkout avisa antes de criar o pedido. */
   readonly minAmountCents?: number;
+  /** Maior número de parcelas aceito pelo gateway (ausente = sem limite próprio). */
+  readonly maxInstallments?: number;
+  /** Consultar o status tem limite de uso no provedor: a conciliação só consulta quando forçada. */
+  readonly statusQueryLimited?: boolean;
+  /** false = o reembolso só pode ser da cobrança inteira (ausente = reembolso parcial permitido). */
+  readonly supportsPartialRefund?: boolean;
   /** Chave pública usada pelo formulário de cartão no navegador (quando aplicável). */
   readonly publicKey?: string | null;
   /** Ação pendente no navegador para um pagamento (somente gateways que exigem). */
@@ -97,7 +121,8 @@ export interface PaymentGateway {
   /** Consulta status atual no provedor (fonte da verdade). */
   getPaymentStatus(providerPaymentId: string): Promise<GatewayPaymentStatus>;
   cancelPayment(providerPaymentId: string): Promise<void>;
-  refund(providerPaymentId: string, amountCents: number, idempotencyKey: string): Promise<RefundResult>;
+  /** `context.reason`: motivo informado pelo lojista, para provedores que exigem justificativa. */
+  refund(providerPaymentId: string, amountCents: number, idempotencyKey: string, context?: { reason?: string }): Promise<RefundResult>;
   /** Valida assinatura e extrai o evento. Corpo bruto é necessário para HMAC. */
   verifyWebhook(request: { headers: Headers; rawBody: string; url: string }): Promise<WebhookVerification>;
 }
