@@ -7,7 +7,7 @@ async function call(base, key, method, path, body, extra = {}) {
       body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15000) });
   } catch { throw new HttpError(502, 'Provedor indisponível'); }
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new HttpError(502, 'Provedor recusou a operação');
+  if (!r.ok) throw Object.assign(new HttpError(502, 'Provedor recusou a operação'), { definitive: r.status >= 400 && r.status < 500 && ![408, 425, 429].includes(r.status) }); // 4xx = recusa; 5xx/timeout = resultado incerto
   return data;
 }
 // Pagamentos: Mercado Pago (Pix). Sem MP_ACCESS_TOKEN a recarga fica indisponível (nada é simulado).
@@ -42,8 +42,8 @@ export function cardIssuer(cfg) {
   const { url, key } = cfg.issuer;
   return {
     enabled: !!url && !!key,
-    async create({ userId, holderName, idempotencyKey }) {
-      const c = await call(url, key, 'POST', '/cards', { external_user_id: String(userId), holder_name: holderName, type: 'virtual' }, { 'Idempotency-Key': idempotencyKey });
+    async create({ userId, holderName, product, type, idempotencyKey }) { // idempotente: a mesma chave devolve o mesmo cartão
+      const c = await call(url, key, 'POST', '/cards', { external_user_id: String(userId), holder_name: holderName, product, type }, { 'Idempotency-Key': idempotencyKey });
       if (!c.id || !c.last4) throw new HttpError(502, 'Resposta inválida do emissor');
       return { ref: String(c.id), brand: c.brand || null, last4: String(c.last4), expMonth: c.exp_month || null, expYear: c.exp_year || null };
     },

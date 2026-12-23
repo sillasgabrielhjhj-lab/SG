@@ -3,7 +3,7 @@ import pg from 'pg';
 pg.types.setTypeParser(20, Number); // int8 -> number (ids, contagens, centavos)
 pg.types.setTypeParser(1700, Number); // numeric -> number
 
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '3';
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,
  role TEXT NOT NULL DEFAULT 'user' CHECK(role IN('user','admin')),status TEXT NOT NULL DEFAULT 'active' CHECK(status IN('active','blocked')),
@@ -31,7 +31,12 @@ CREATE TABLE IF NOT EXISTS audit_logs(id BIGINT GENERATED ALWAYS AS IDENTITY PRI
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rate_limits(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,key TEXT NOT NULL,at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS ix_orders_user ON orders(user_id,id);CREATE INDEX IF NOT EXISTS ix_dep_user ON deposits(user_id,id);CREATE INDEX IF NOT EXISTS ix_led_user ON ledger(user_id,id);
-CREATE INDEX IF NOT EXISTS ix_rate ON rate_limits(key,at);CREATE INDEX IF NOT EXISTS ix_comm_aff ON commissions(affiliate_id,status);`;
+CREATE INDEX IF NOT EXISTS ix_rate ON rate_limits(key,at);CREATE INDEX IF NOT EXISTS ix_comm_aff ON commissions(affiliate_id,status);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS brand TEXT NOT NULL DEFAULT '',ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT '',ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT '',
+ ADD COLUMN IF NOT EXISTS issuer_product TEXT NOT NULL DEFAULT '',ADD COLUMN IF NOT EXISTS deleted INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_key ON orders(user_id,client_key);
+ALTER TABLE cards ADD COLUMN IF NOT EXISTS order_id BIGINT UNIQUE REFERENCES orders(id);`;
 
 const toPg = (sql) => { let i = 0; return sql.replace(/\?/g, () => `$${++i}`); }; // mantém SQL com "?" e converte para $1..$n
 function wrap(query) {

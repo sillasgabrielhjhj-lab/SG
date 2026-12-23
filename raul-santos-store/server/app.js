@@ -1,7 +1,7 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, normalize, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HttpError, sha, token, hashPw, checkPw, audit, str, int, limit } from './lib.js';
+import { HttpError, sha, token, hashPw, checkPw, audit, str, int, limit, cardLike } from './lib.js';
 import { paymentProvider, cardIssuer } from './providers.js';
 
 const PUB = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'public');
@@ -14,6 +14,7 @@ export function createApp({ db, config }) {
   const R = (m, p, auth, h) => routes.push({ m, re: new RegExp('^' + p.replace(/:id/g, '(?<id>\\d{1,12})').replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), auth, h });
   // Dentro de transação, SEMPRE use o handle `d` da transação (nunca abrir 2ª conexão do pool enquanto segura uma).
   const setting = async (d, k, def) => (await d.get('SELECT value FROM settings WHERE key=?', [k]))?.value ?? def;
+  const MAX_CARDS = 10; // teto de cartões ativos + em emissão por cliente (antifraude)
   const rate = async (d = db) => Number(await setting(d, 'commission_percent', config.commissionPercent));
   const minPayout = async (d = db) => Number(await setting(d, 'min_payout_cents', config.minPayout));
 
@@ -53,6 +54,7 @@ export function createApp({ db, config }) {
     if (!cur) throw new HttpError(404, 'Pedido não encontrado');
     const ok = { pending: ['processing', 'completed', 'cancelled'], processing: ['completed', 'cancelled'] }[cur.status] || [];
     if (!ok.includes(status)) throw new HttpError(409, 'Transição de status inválida');
+    if (status === 'completed' && cur.kind === 'mix') throw new HttpError(409, 'Pedido de cartão só conclui pela emissão no emissor');
     await t.run('UPDATE orders SET status=?,updated_at=now() WHERE id=?', [status, id]);
     if (status === 'cancelled') {
       await ledger(t, cur.user_id, cur.total_cents, 'refund', 'order', id);
@@ -61,6 +63,35 @@ export function createApp({ db, config }) {
     if (status === 'completed') await accrue(t, cur);
     return { ...cur, status };
   });
+
+  // ---------- emissão de cartões (pedidos MIX) ----------
+  // O pedido nasce "em andamento" (saldo já debitado, de forma atômica); a emissão é feita SOMENTE pela API do emissor, com chave de
+  // idempotência por pedido. Recusa definitiva (4xx) => estorno + estoque de volta; falha transitória => segue em andamento e é reprocessado.
+  const lease = (id, secs) => db.get("UPDATE orders SET updated_at=now() WHERE id=? AND kind='mix' AND status='processing' AND updated_at <= now() - make_interval(secs => ?::float8) RETURNING id", [id, secs]);
+  async function fulfil(id) {
+    const o = await db.get("SELECT o.*,p.issuer_product,p.card_type,u.name AS holder FROM orders o JOIN products p ON p.id=o.product_id JOIN users u ON u.id=o.user_id WHERE o.id=? AND o.kind='mix' AND o.status='processing'", [id]);
+    if (!o) return;
+    let r;
+    try { r = await issuer.create({ userId: o.user_id, holderName: o.holder, product: o.issuer_product, type: o.card_type, idempotencyKey: 'order-' + id }); }
+    catch (e) {
+      if (e.definitive) { await setOrder(id, 'cancelled').catch(() => {}); await audit(db, o.user_id, 'card_order.refused', { id }); }
+      return;
+    }
+    await db.tx(async (t) => {
+      const cur = await t.get('SELECT * FROM orders WHERE id=? FOR UPDATE', [id]);
+      if (cur.status !== 'processing') return audit(t, o.user_id, 'card_order.orphan_card', { id, ref: r.ref }); // cancelado durante a emissão: conferir no emissor
+      await t.run('INSERT INTO cards(user_id,issuer_ref,brand,last4,exp_month,exp_year,order_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING', [o.user_id, r.ref, r.brand, r.last4, r.expMonth, r.expYear, id]);
+      if (!(await t.get('SELECT 1 AS x FROM cards WHERE order_id=?', [id]))) throw new HttpError(409, 'Cartão do emissor já vinculado a outro pedido');
+      await t.run("UPDATE orders SET status='completed',updated_at=now() WHERE id=?", [id]);
+      await accrue(t, cur); await audit(t, o.user_id, 'card_order.completed', { id, last4: r.last4 });
+    });
+  }
+  const safeFulfil = (id) => fulfil(id).catch((e) => console.error('card_order', id, e.message));
+  const reconcileCards = async (userId) => { // chamado ao listar pedidos: retoma emissões que ficaram em andamento
+    const rows = await db.all("SELECT id FROM orders WHERE user_id=? AND kind='mix' AND status='processing' AND updated_at <= now() - interval '15 seconds' ORDER BY id LIMIT 3", [userId]);
+    await Promise.all(rows.map(async (x) => (await lease(x.id, 15)) && safeFulfil(x.id)));
+  };
+  const cardOrder = (id) => db.get('SELECT o.id,o.product_name,o.total_cents,o.status,o.created_at,k.brand,k.last4,k.exp_month,k.exp_year FROM orders o LEFT JOIN cards k ON k.order_id=o.id WHERE o.id=?', [id]);
 
   // ---------- auth ----------
   const cookie = (v, age) => `rs_session=${v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${config.secureCookie ? '; Secure' : ''}`;
@@ -123,29 +154,49 @@ export function createApp({ db, config }) {
   R('GET', '/api/products', true, async (c) => {
     const kind = c.url.searchParams.get('kind');
     if (!['unit', 'mix'].includes(kind)) throw new HttpError(400, 'kind inválido');
-    return (await db.all('SELECT id,kind,name,description,details,price_cents,stock FROM products WHERE active=1 AND kind=? ORDER BY id DESC', [kind]))
+    return (await db.all('SELECT id,kind,name,description,details,price_cents,stock,brand,category,card_type FROM products WHERE active=1 AND deleted=0 AND kind=? ORDER BY id DESC', [kind]))
       .map((p) => ({ ...p, available: p.stock === null || p.stock > 0 }));
   });
   R('POST', '/api/orders', true, async (c) => {
     if (c.user.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
     const pid = int(c.body.product_id, 1, 1e9, 'Produto'), qty = int(c.body.qty ?? 1, 1, 100, 'Quantidade');
     return db.tx(async (t) => {
-      const p = await t.get('SELECT * FROM products WHERE id=? AND active=1', [pid]);
+      const p = await t.get("SELECT * FROM products WHERE id=? AND active=1 AND deleted=0 AND kind='unit'", [pid]);
       if (!p) throw new HttpError(404, 'Produto indisponível');
       if (p.stock !== null && (await t.run('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?', [qty, pid, qty])).changes !== 1) throw new HttpError(409, 'Estoque insuficiente');
-      const total = p.price_cents * qty, status = p.kind === 'unit' ? 'completed' : 'pending';
-      const o = await t.get('INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status) VALUES(?,?,?,?,?,?,?,?) RETURNING *', [c.user.id, pid, p.kind, p.name, qty, p.price_cents, total, status]);
+      const total = p.price_cents * qty;
+      const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status) VALUES(?,?,?,?,?,?,?,'completed') RETURNING *", [c.user.id, pid, p.kind, p.name, qty, p.price_cents, total]);
       await ledger(t, c.user.id, -total, 'purchase', 'order', o.id); // lança erro 402 e desfaz tudo se o saldo não cobrir
-      if (status === 'completed') await accrue(t, o);
+      await accrue(t, o);
       await audit(t, c.user.id, 'order.created', { id: o.id, total }, c.ip); return o;
     });
   });
-  R('GET', '/api/orders', true, (c) => db.all('SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind=? ORDER BY id DESC LIMIT 200', [c.user.id, c.url.searchParams.get('kind') === 'mix' ? 'mix' : 'unit']));
-  R('POST', '/api/orders/:id/cancel', true, async (c) => {
-    const o = await db.get('SELECT * FROM orders WHERE id=? AND user_id=?', [c.params.id, c.user.id]);
-    if (!o || o.kind !== 'mix') throw new HttpError(404, 'Pedido não encontrado');
-    if (o.status !== 'pending') throw new HttpError(409, 'Só pedidos pendentes podem ser cancelados');
-    const r = await setOrder(o.id, 'cancelled'); await audit(db, c.user.id, 'order.cancelled', { id: o.id }, c.ip); return r;
+  R('GET', '/api/orders', true, async (c) => {
+    if (c.url.searchParams.get('kind') !== 'mix') return db.all("SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind='unit' ORDER BY id DESC LIMIT 200", [c.user.id]);
+    await reconcileCards(c.user.id);
+    return db.all("SELECT o.id,o.product_name,o.total_cents,o.status,o.created_at,k.brand,k.last4,k.exp_month,k.exp_year FROM orders o LEFT JOIN cards k ON k.order_id=o.id WHERE o.user_id=? AND o.kind='mix' ORDER BY o.id DESC LIMIT 200", [c.user.id]);
+  });
+  // Compra de cartão com saldo: exige conta ativa + KYC aprovado + emissor configurado (checado ANTES de cobrar). Idempotente por Idempotency-Key.
+  R('POST', '/api/mix/orders', true, async (c) => {
+    const u = c.user, pid = int(c.body.product_id, 1, 1e9, 'Produto'), key = str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key');
+    if (!issuer.enabled) throw new HttpError(503, 'Emissão de cartões indisponível no momento');
+    if (u.kyc_status !== 'approved') throw new HttpError(403, 'Verificação de identidade (KYC) pendente');
+    await limit(db, 'card' + u.id, 10, 36e5);
+    const { o, fresh } = await db.tx(async (t) => {
+      await t.run('SELECT 1 FROM users WHERE id=? FOR UPDATE', [u.id]); // serializa as compras do mesmo usuário
+      const p = await t.get("SELECT * FROM products WHERE id=? AND kind='mix' AND active=1 AND deleted=0", [pid]);
+      if (!p) throw new HttpError(404, 'Cartão indisponível');
+      const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status,client_key) VALUES(?,?,'mix',?,1,?,?,'processing',?) ON CONFLICT(user_id,client_key) DO NOTHING RETURNING *", [u.id, pid, p.name, p.price_cents, p.price_cents, key]);
+      if (!o) return { o: await t.get('SELECT * FROM orders WHERE user_id=? AND client_key=?', [u.id, key]) }; // repetição da mesma compra: não cobra de novo
+      const open = (await t.get("SELECT (SELECT COUNT(*) FROM cards WHERE user_id=? AND status<>'cancelled')::int + (SELECT COUNT(*) FROM orders WHERE user_id=? AND kind='mix' AND status='processing' AND id<>?)::int AS n", [u.id, u.id, o.id])).n;
+      if (open >= MAX_CARDS) throw new HttpError(409, 'Limite de cartões atingido');
+      if (p.stock !== null && (await t.run('UPDATE products SET stock=stock-1 WHERE id=? AND stock>=1', [pid])).changes !== 1) throw new HttpError(409, 'Cartão esgotado');
+      await ledger(t, u.id, -p.price_cents, 'purchase', 'order', o.id); // 402 e desfaz tudo se o saldo não cobrir
+      await audit(t, u.id, 'order.created', { id: o.id, total: p.price_cents, kind: 'mix' }, c.ip);
+      return { o, fresh: true };
+    });
+    if (fresh) await safeFulfil(o.id); // confirmação automática: emite no emissor logo após o débito
+    return cardOrder(o.id);
   });
   R('GET', '/api/ledger', true, (c) => db.all('SELECT type,amount_cents,balance_after,created_at FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100', [c.user.id]));
 
@@ -217,17 +268,7 @@ export function createApp({ db, config }) {
 
   // ---------- cartões (emissor autorizado) ----------
   R('GET', '/api/cards', true, async (c) => ({ enabled: issuer.enabled, cards: await db.all('SELECT id,brand,last4,exp_month,exp_year,status,created_at FROM cards WHERE user_id=? ORDER BY id DESC', [c.user.id]) }));
-  R('POST', '/api/cards', true, async (c) => {
-    if (!issuer.enabled) throw new HttpError(503, 'Emissor de cartões não configurado');
-    const u = c.user;
-    if (u.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
-    if (u.kyc_status !== 'approved') throw new HttpError(403, 'Verificação de identidade (KYC) pendente');
-    await limit(db, 'card' + u.id, 3, 864e5);
-    if ((await db.get("SELECT COUNT(*)::int AS n FROM cards WHERE user_id=? AND status<>'cancelled'", [u.id])).n >= 3) throw new HttpError(409, 'Limite de cartões atingido');
-    const r = await issuer.create({ userId: u.id, holderName: u.name, idempotencyKey: str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key') });
-    await db.run('INSERT INTO cards(user_id,issuer_ref,brand,last4,exp_month,exp_year) VALUES(?,?,?,?,?,?) ON CONFLICT(issuer_ref) DO NOTHING', [u.id, r.ref, r.brand, r.last4, r.expMonth, r.expYear]);
-    await audit(db, u.id, 'card.issued', { last4: r.last4 }, c.ip); return { ok: true };
-  });
+  R('POST', '/api/cards', true, () => { throw new HttpError(409, 'Cartões são adquiridos na aba Pacotes MIX'); }); // sem emissão avulsa: todo cartão nasce de um pedido pago
 
   // ---------- admin ----------
   const A = (m, p, h) => R(m, p, 'admin', h);
@@ -256,21 +297,37 @@ export function createApp({ db, config }) {
     }
     await audit(db, c.user.id, 'admin.user_update', { id, ...b }, c.ip); return { ok: true };
   });
-  const prod = (b) => [b.kind, str(b.name, 2, 120, 'Nome'), String(b.description ?? '').slice(0, 500), String(b.details ?? '').slice(0, 4000), int(b.price_cents, 1, 1e9, 'Preço'),
-    b.stock === null || b.stock === undefined || b.stock === '' ? null : int(b.stock, 0, 1e9, 'Estoque'), b.active === false ? 0 : 1];
-  A('GET', '/api/admin/products', list('SELECT * FROM products ORDER BY id DESC'));
+  const BRANDS = ['Visa', 'Mastercard', 'Elo', 'American Express', 'Hipercard'];
+  const prod = (b) => {
+    if (!['unit', 'mix'].includes(b.kind)) throw new HttpError(400, 'kind inválido');
+    const mix = b.kind === 'mix', name = str(b.name, 2, 120, 'Nome'), desc = String(b.description ?? '').slice(0, 500), det = String(b.details ?? '').slice(0, 4000);
+    if (cardLike(`${name} ${desc} ${det}`)) throw new HttpError(400, 'O catálogo não aceita números de cartão');
+    if (mix && !BRANDS.includes(b.brand)) throw new HttpError(400, 'Bandeira inválida');
+    if (mix && !['virtual', 'prepaid'].includes(b.card_type)) throw new HttpError(400, 'Tipo de cartão inválido');
+    return [b.kind, name, desc, det, int(b.price_cents, 1, 1e9, 'Preço'), b.stock === null || b.stock === undefined || b.stock === '' ? null : int(b.stock, 0, 1e9, 'Estoque'), b.active === false ? 0 : 1,
+      mix ? b.brand : '', mix ? str(b.category, 2, 40, 'Categoria') : '', mix ? b.card_type : '', mix ? str(b.issuer_product, 1, 80, 'Código no emissor') : ''];
+  };
+  A('GET', '/api/admin/products', list('SELECT * FROM products WHERE deleted=0 ORDER BY id DESC'));
   A('POST', '/api/admin/products', async (c) => {
-    if (!['unit', 'mix'].includes(c.body.kind)) throw new HttpError(400, 'kind inválido');
-    const r = await db.get('INSERT INTO products(kind,name,description,details,price_cents,stock,active) VALUES(?,?,?,?,?,?,?) RETURNING id', prod(c.body));
+    const r = await db.get('INSERT INTO products(kind,name,description,details,price_cents,stock,active,brand,category,card_type,issuer_product) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id', prod(c.body));
     await audit(db, c.user.id, 'admin.product_create', { id: r.id }, c.ip); return { id: r.id };
   });
-  A('PUT', '/api/admin/products/:id', async (c) => {
-    if (!['unit', 'mix'].includes(c.body.kind)) throw new HttpError(400, 'kind inválido');
-    await db.run('UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=? WHERE id=?', [...prod(c.body), c.params.id]);
+  A('PUT', '/api/admin/products/:id', async (c) => { // o tipo (unit/mix) não muda depois de criado
+    const r = await db.run('UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=?,brand=?,category=?,card_type=?,issuer_product=? WHERE id=? AND kind=? AND deleted=0', [...prod(c.body), c.params.id, c.body.kind]);
+    if (r.changes !== 1) throw new HttpError(404, 'Produto não encontrado');
     await audit(db, c.user.id, 'admin.product_update', { id: c.params.id }, c.ip); return { ok: true };
+  });
+  A('DELETE', '/api/admin/products/:id', async (c) => { // remoção lógica: sai do catálogo e o histórico de pedidos é preservado
+    if ((await db.run('UPDATE products SET deleted=1,active=0 WHERE id=? AND deleted=0', [c.params.id])).changes !== 1) throw new HttpError(404, 'Produto não encontrado');
+    await audit(db, c.user.id, 'admin.product_delete', { id: c.params.id }, c.ip); return { ok: true };
   });
   A('GET', '/api/admin/orders', list('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 300'));
   A('PATCH', '/api/admin/orders/:id', async (c) => { const r = await setOrder(Number(c.params.id), String(c.body.status)); await audit(db, c.user.id, 'admin.order_status', { id: c.params.id, status: c.body.status }, c.ip); return r; });
+  A('POST', '/api/admin/orders/:id/retry', async (c) => { // retoma a emissão (idempotente no emissor)
+    const id = Number(c.params.id);
+    if (!(await lease(id, 0))) throw new HttpError(409, 'Pedido não está em andamento');
+    await safeFulfil(id); await audit(db, c.user.id, 'admin.order_retry', { id }, c.ip); return cardOrder(id);
+  });
   A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
   A('GET', '/api/admin/payouts', list('SELECT p.*,u.email FROM payouts p JOIN users u ON u.id=p.affiliate_id ORDER BY p.id DESC LIMIT 300'));
   A('PATCH', '/api/admin/payouts/:id', (c) => db.tx(async (t) => {

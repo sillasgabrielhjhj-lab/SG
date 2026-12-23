@@ -26,3 +26,12 @@ export async function limit(db, key, max, windowMs) {
   await db.run('INSERT INTO rate_limits(key) VALUES(?)', [key]);
   if (Math.random() < 0.02) await db.run("DELETE FROM rate_limits WHERE at < now() - interval '1 day'");
 }
+// O catálogo nunca aceita números de cartão: 13–19 dígitos que passam no Luhn são recusados.
+export function cardLike(text) {
+  for (const m of String(text).matchAll(/\d(?:[ -]?\d){12,18}/g)) {
+    const d = m[0].replace(/\D/g, ''); let sum = 0;
+    for (let i = 0; i < d.length; i++) { let n = +d[d.length - 1 - i]; if (i % 2) { n *= 2; if (n > 9) n -= 9; } sum += n; }
+    if (sum % 10 === 0) return true;
+  }
+  return false;
+}

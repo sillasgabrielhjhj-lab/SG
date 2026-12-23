@@ -4,7 +4,7 @@ const brl = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', curren
 const dt = (s) => (s ? new Date(s).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
 const ST = { pending: 'Pendente', processing: 'Em andamento', completed: 'Concluído', cancelled: 'Cancelado', confirmed: 'Confirmado', failed: 'Falhou', review: 'Em análise', active: 'Ativa', blocked: 'Bloqueada', requested: 'Solicitado', paid: 'Pago', rejected: 'Rejeitado', available: 'Disponível', approved: 'Aprovado', none: 'Não verificado', frozen: 'Congelado' };
 const tag = (s) => `<span class="tag ${esc(s)}">${esc(ST[s] || s)}</span>`;
-let me = null;
+let me = null, poll;
 
 async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const r = await fetch('/api' + path, { method, headers: { ...(body && { 'Content-Type': 'application/json' }), ...headers }, body: body && JSON.stringify(body) });
@@ -14,10 +14,10 @@ async function api(path, { method = 'GET', body, headers = {} } = {}) {
 }
 function toast(m, err) { const d = document.createElement('div'); if (err) d.className = 'err'; d.textContent = m; $('#toast').append(d); setTimeout(() => d.remove(), 4500); }
 const act = (fn) => async (e) => { e.preventDefault?.(); try { await fn(e); } catch (x) { toast(x.message, true); } };
-const table = (cols, rows) => rows.length ? `<div class="tw"><table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td>${c[1](r)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<div class="empty">Nenhum registro ainda.</div>';
+const table = (cols, rows) => rows.length ? `<div class="tw"><table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td data-label="${c[0]}">${c[1](r)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<div class="empty">Nenhum registro ainda.</div>';
 const form = (e) => Object.fromEntries(new FormData(e.target));
 
-const PAGES = { painel: ['Painel', painel], unidade: ['Unidade', () => shop('unit')], mix: ['Pacotes MIX', () => shop('mix')], afiliados: ['Afiliados', afiliados], recarga: ['Recarga', recarga], perfil: ['Perfil', perfil] };
+const PAGES = { painel: ['Painel', painel], unidade: ['Unidade', () => shop('unit')], mix: ['Pacotes MIX', mix], afiliados: ['Afiliados', afiliados], recarga: ['Recarga', recarga], perfil: ['Perfil', perfil] };
 async function boot() {
   try { me = await api('/me'); } catch { me = null; }
   if (!me) return authView();
@@ -25,6 +25,7 @@ async function boot() {
 }
 addEventListener('hashchange', () => me && route());
 async function route() {
+  clearInterval(poll);
   const key = location.hash.slice(2) || 'painel';
   const pages = { ...PAGES, ...(me.role === 'admin' && { admin: ['Admin', admin] }) };
   const [, fn] = pages[key] || pages.painel; const cur = pages[key] ? key : 'painel';
@@ -57,14 +58,35 @@ async function painel() {
   <div class="grid g2" style="margin-top:1rem"><div class="card"><h3>Compras recentes</h3>${table(cols, d.recent_purchases)}</div><div class="card"><h3>Pedidos MIX</h3>${table(cols, d.recent_mix)}</div></div>`;
 }
 
+const BRANDS = ['Visa', 'Mastercard', 'Elo', 'American Express', 'Hipercard'], TP = { virtual: 'Virtual', prepaid: 'Pré-pago' };
+const mixHist = (os) => table([['#', (r) => r.id], ['Cartão', (r) => esc(r.product_name)], ['Total', (r) => brl(r.total_cents)],
+  ['Status', (r) => tag(r.status) + (r.status === 'cancelled' ? ' <small class="mut">valor estornado</small>' : '')],
+  ['Cartão emitido', (r) => (r.last4 ? `${esc(r.brand || 'Cartão')} •••• ${esc(r.last4)}${r.exp_month ? ` · val. ${String(r.exp_month).padStart(2, '0')}/${r.exp_year}` : ''}` : r.status === 'processing' ? 'Emitindo…' : '—')],
+  ['Data', (r) => dt(r.created_at)]], os);
+
+async function mix() {
+  me = await api('/me');
+  const [ps, os] = await Promise.all([api('/products?kind=mix'), api('/orders?kind=mix')]);
+  const ready = me.cards_enabled && me.kyc_status === 'approved';
+  const note = !me.cards_enabled ? 'Emissão de cartões indisponível no momento: o emissor autorizado ainda não foi configurado. Nenhuma cobrança é feita.'
+    : me.kyc_status !== 'approved' ? `Para comprar cartões é necessária a verificação de identidade (KYC) aprovada. Situação atual: <b>${esc(ST[me.kyc_status])}</b>. <a href="#/perfil">Ir ao Perfil</a>` : '';
+  const items = ps.length ? ps.map((p) => `<article class="card prod"><div class="cc"><span class="c">${esc(p.category)}</span><span class="b">${esc(p.brand)}</span><span class="n">•••• •••• •••• ••••</span></div>
+    <h3>${esc(p.name)}</h3><div class="tags"><span class="tag">${esc(p.brand)}</span><span class="tag cat">${esc(p.category)}</span><span class="tag">${TP[p.card_type] || ''}</span></div>
+    <p class="mut">${esc(p.description)}</p>${p.details ? `<details><summary>Detalhes</summary><p class="mut" style="white-space:pre-wrap">${esc(p.details)}</p></details>` : ''}
+    <div class="foot"><div><span class="price">${brl(p.price_cents)}</span><br><small class="mut">${p.available ? (p.stock === null ? 'Disponível' : `${p.stock} em estoque`) : 'Indisponível'}</small></div>
+    <button class="btn buy" data-card="${p.id}" data-k="${crypto.randomUUID()}" ${p.available && ready ? '' : 'disabled'}>Comprar agora</button></div></article>`).join('')
+    : '<div class="card empty">Nenhum cartão cadastrado pelo administrador ainda.</div>';
+  return `<h2>Pacotes MIX</h2><p class="mut">Cartões virtuais e pré-pagos emitidos por instituição autorizada. Saldo: <b id="bal">${brl(me.balance_cents)}</b></p>${note ? `<div class="notice">${note}</div>` : ''}
+  <div class="grid g3">${items}</div><div class="card" style="margin-top:1rem"><h3>Histórico de compras</h3><div id="hist">${mixHist(os)}</div></div>`;
+}
+
 async function shop(kind) {
   const [ps, os] = await Promise.all([api('/products?kind=' + kind), api('/orders?kind=' + kind)]);
   const cards = ps.length ? ps.map((p) => `<div class="card"><h3>${esc(p.name)}</h3><p class="mut">${esc(p.description)}</p>${p.details ? `<details><summary>Detalhes</summary><p class="mut" style="white-space:pre-wrap">${esc(p.details)}</p></details>` : ''}
     <p><span class="price">${brl(p.price_cents)}</span> · ${p.available ? (p.stock === null ? 'Disponível' : `${p.stock} em estoque`) : '<span class="tag failed">Indisponível</span>'}</p>
     <div class="row"><input type="number" min="1" max="100" value="1" style="width:80px" data-q="${p.id}"><button class="btn" data-buy="${p.id}" ${p.available ? '' : 'disabled'}>Comprar</button></div></div>`).join('') : '<div class="card empty">Nenhum item cadastrado pelo administrador ainda.</div>';
-  return `<h2>${kind === 'unit' ? 'Unidades autorizadas' : 'Pacotes MIX'}</h2><p class="mut">Saldo: <b>${brl(me.balance_cents)}</b></p><div class="grid g3">${cards}</div>
-  <div class="card" style="margin-top:1rem"><h3>${kind === 'unit' ? 'Histórico de aquisição' : 'Meus pedidos MIX'}</h3>${table([['#', (r) => r.id], ['Item', (r) => esc(r.product_name)], ['Qtd', (r) => r.qty], ['Total', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)],
-    ...(kind === 'mix' ? [['', (r) => (r.status === 'pending' ? `<button class="btn ghost sm" data-cancel="${r.id}">Cancelar</button>` : '')]] : [])], os)}</div>`;
+  return `<h2>Unidades autorizadas</h2><p class="mut">Saldo: <b>${brl(me.balance_cents)}</b></p><div class="grid g3">${cards}</div>
+  <div class="card" style="margin-top:1rem"><h3>Histórico de aquisição</h3>${table([['#', (r) => r.id], ['Item', (r) => esc(r.product_name)], ['Qtd', (r) => r.qty], ['Total', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)]], os)}</div>`;
 }
 
 async function afiliados() {
@@ -107,12 +129,15 @@ async function admin() {
   if (t === 'summary') body = `<div class="grid g4">${[['Usuários', d.users], ['Saldos em conta', brl(d.balances)], ['Depósitos confirmados', brl(d.deposits)], ['Vendas', brl(d.sales)], ['MIX em aberto', d.open_mix], ['Saques pendentes', d.open_payouts], ['KYC pendentes', d.kyc_pending]].map(([k, v]) => `<div class="card kpi"><small>${k}</small><div class="v">${v}</div></div>`).join('')}</div>`;
   if (t === 'users') body = table([['#', (r) => r.id], ['Nome', (r) => esc(r.name)], ['E-mail', (r) => esc(r.email)], ['Saldo', (r) => brl(r.balance_cents)], ['Conta', (r) => tag(r.status)], ['KYC', (r) => tag(r.kyc_status)],
     ['', (r) => `<button class="btn ghost sm" data-u="${r.id}" data-b='{"status":"${r.status === 'active' ? 'blocked' : 'active'}"}'>${r.status === 'active' ? 'Bloquear' : 'Ativar'}</button> <button class="btn ghost sm" data-u="${r.id}" data-b='{"kyc_status":"approved"}'>Aprovar KYC</button> <button class="btn ghost sm" data-u="${r.id}" data-b='{"kyc_status":"rejected"}'>Rejeitar</button>`]], d);
-  if (t === 'products') body = `<form id="np" class="card grid g3"><div><label>Tipo</label><select name="kind"><option value="unit">Unidade</option><option value="mix">Pacote MIX</option></select></div><div><label>Nome</label><input name="name" required></div><div><label>Preço (R$)</label><input name="price" type="number" step="0.01" min="0.01" required></div>
-    <div><label>Estoque (vazio = ilimitado)</label><input name="stock" type="number" min="0"></div><div><label>Descrição</label><input name="description"></div><div><label>Detalhes</label><input name="details"></div><div><br><button class="btn">Cadastrar</button></div></form><br>` +
-    table([['#', (r) => r.id], ['Tipo', (r) => r.kind], ['Nome', (r) => esc(r.name)], ['Preço', (r) => brl(r.price_cents)], ['Estoque', (r) => r.stock ?? '∞'], ['Ativo', (r) => tag(r.active ? 'active' : 'blocked')],
-      ['', (r) => `<button class="btn ghost sm" data-p='${esc(JSON.stringify({ ...r, active: !r.active }))}'>${r.active ? 'Desativar' : 'Ativar'}</button>`]], d);
+  if (t === 'products') body = `<form id="np" class="card grid g3"><input type="hidden" name="pid"><input type="hidden" name="pact" value="1"><div><label>Tipo</label><select name="kind"><option value="unit">Unidade</option><option value="mix">Pacote MIX (cartão)</option></select></div><div><label>Nome</label><input name="name" required></div><div><label>Preço (R$)</label><input name="price" type="number" step="0.01" min="0.01" required></div>
+    <div class="cf"><label>Bandeira</label><select name="brand">${BRANDS.map((b) => `<option>${b}</option>`).join('')}</select></div><div class="cf"><label>Categoria</label><input name="category" maxlength="40" list="cats" placeholder="Ex.: Platinum, Black"><datalist id="cats"><option>Platinum</option><option>Black</option><option>Gold</option><option>Internacional</option></datalist></div>
+    <div class="cf"><label>Tipo de cartão</label><select name="card_type"><option value="virtual">Virtual</option><option value="prepaid">Pré-pago</option></select></div><div class="cf"><label>Código do produto no emissor</label><input name="issuer_product" maxlength="80"></div>
+    <div><label>Estoque (vazio = ilimitado)</label><input name="stock" type="number" min="0"></div><div><label>Descrição</label><input name="description"></div><div><label>Detalhes</label><input name="details"></div>
+    <div><br><button class="btn" id="save">Cadastrar</button> <button type="button" class="btn ghost" id="canc" hidden>Cancelar edição</button></div></form><br>` +
+    table([['#', (r) => r.id], ['Tipo', (r) => (r.kind === 'mix' ? 'Cartão' : 'Unidade')], ['Nome', (r) => esc(r.name)], ['Bandeira · categoria', (r) => (r.kind === 'mix' ? esc(`${r.brand} · ${r.category} · ${TP[r.card_type] || ''}`) : '—')], ['Preço', (r) => brl(r.price_cents)], ['Estoque', (r) => r.stock ?? '∞'], ['Ativo', (r) => tag(r.active ? 'active' : 'blocked')],
+      ['', (r) => `<button class="btn ghost sm" data-edit='${esc(JSON.stringify(r))}'>Editar</button> <button class="btn ghost sm" data-p='${esc(JSON.stringify({ ...r, active: !r.active }))}'>${r.active ? 'Desativar' : 'Ativar'}</button> <button class="btn ghost sm" data-del="${r.id}">Remover</button>`]], d);
   if (t === 'orders') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Item', (r) => esc(r.product_name) + ' ×' + r.qty], ['Total', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)],
-    ['', (r) => (['pending', 'processing'].includes(r.status) ? `${r.status === 'pending' ? `<button class="btn ghost sm" data-o="${r.id}" data-s="processing">Iniciar</button> ` : ''}<button class="btn sm" data-o="${r.id}" data-s="completed">Concluir</button> <button class="btn ghost sm" data-o="${r.id}" data-s="cancelled">Cancelar</button>` : '')]], d);
+    ['', (r) => (r.status === 'processing' ? `<button class="btn sm" data-retry="${r.id}">Reprocessar</button> <button class="btn ghost sm" data-o="${r.id}" data-s="cancelled" data-cf="Cancelar e estornar o cliente? Faça isso só se o emissor NÃO emitiu o cartão.">Cancelar</button>` : '')]], d);
   if (t === 'deposits') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Ref. provedor', (r) => esc(r.provider_ref || '—')], ['Data', (r) => dt(r.created_at)]], d);
   if (t === 'payouts') body = table([['#', (r) => r.id], ['Afiliado', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Pix', (r) => esc(r.pix_key)], ['Status', (r) => tag(r.status)],
     ['', (r) => (r.status === 'requested' ? `<button class="btn sm" data-pay="${r.id}" data-s="paid">Marcar pago</button> <button class="btn ghost sm" data-pay="${r.id}" data-s="rejected">Rejeitar</button>` : dt(r.processed_at))]], d);
@@ -126,21 +151,51 @@ async function admin() {
 function bind(page) {
   const on = (sel, ev, fn) => document.querySelectorAll(sel).forEach((el) => (el[ev] = act(() => fn(el))));
   const reload = () => route();
+  on('[data-card]', 'onclick', async (el) => { // compra de cartão: um clique = uma cobrança (a chave de idempotência acompanha o botão)
+    el.disabled = true;
+    try {
+      const o = await api('/mix/orders', { method: 'POST', body: { product_id: +el.dataset.card }, headers: { 'Idempotency-Key': el.dataset.k } });
+      me = await api('/me');
+      toast(o.status === 'completed' ? `Cartão emitido: ${o.brand || 'cartão'} •••• ${o.last4}` : o.status === 'cancelled' ? 'O emissor recusou a emissão. O valor foi estornado.' : 'Pagamento recebido. A emissão está em andamento e será confirmada automaticamente.', o.status === 'cancelled');
+      reload();
+    } catch (x) { el.disabled = false; throw x; }
+  });
   on('[data-buy]', 'onclick', async (el) => { const o = await api('/orders', { method: 'POST', body: { product_id: +el.dataset.buy, qty: +$(`[data-q="${el.dataset.buy}"]`).value } }); me = await api('/me'); toast(`Pedido #${o.id} realizado`); reload(); });
-  on('[data-cancel]', 'onclick', async (el) => { await api(`/orders/${el.dataset.cancel}/cancel`, { method: 'POST' }); me = await api('/me'); toast('Pedido cancelado e valor estornado'); reload(); });
   on('[data-t]', 'onclick', (el) => { sessionStorage.setItem('at', el.dataset.t); reload(); });
   on('[data-u]', 'onclick', async (el) => { await api('/admin/users/' + el.dataset.u, { method: 'PATCH', body: JSON.parse(el.dataset.b) }); reload(); });
-  on('[data-o]', 'onclick', async (el) => { await api('/admin/orders/' + el.dataset.o, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
+  on('[data-retry]', 'onclick', async (el) => { await api('/admin/orders/' + el.dataset.retry + '/retry', { method: 'POST' }); reload(); });
+  on('[data-o]', 'onclick', async (el) => { if (el.dataset.cf && !confirm(el.dataset.cf)) return; await api('/admin/orders/' + el.dataset.o, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
   on('[data-pay]', 'onclick', async (el) => { await api('/admin/payouts/' + el.dataset.pay, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
   on('[data-c]', 'onclick', async (el) => { await api('/admin/cards/' + el.dataset.c, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
   on('[data-p]', 'onclick', async (el) => { const p = JSON.parse(el.dataset.p); await api('/admin/products/' + p.id, { method: 'PUT', body: p }); reload(); });
   const sub = (id, fn) => { const f = $(id); if (f) f.onsubmit = act(fn); };
-  sub('#np', async (e) => { const v = form(e); await api('/admin/products', { method: 'POST', body: { kind: v.kind, name: v.name, description: v.description, details: v.details, price_cents: Math.round(v.price * 100), stock: v.stock === '' ? null : +v.stock } }); toast('Produto cadastrado'); reload(); });
+  const np = $('#np'); // formulário de produtos: campos de cartão só aparecem para "Pacote MIX"
+  if (np) {
+    const sync = () => { const m = np.kind.value === 'mix'; np.querySelectorAll('.cf').forEach((d) => { d.hidden = !m; d.querySelectorAll('input,select').forEach((i) => (i.disabled = !m)); }); np.category.required = np.issuer_product.required = m; };
+    np.kind.onchange = sync; sync(); $('#canc').onclick = () => reload();
+    on('[data-edit]', 'onclick', (el) => {
+      const p = JSON.parse(el.dataset.edit), f = np.elements;
+      f.pid.value = p.id; f.pact.value = p.active ? '1' : '0'; f.kind.value = p.kind; f.kind.disabled = true; f.name.value = p.name; f.price.value = (p.price_cents / 100).toFixed(2); f.stock.value = p.stock ?? '';
+      f.description.value = p.description; f.details.value = p.details; f.brand.value = p.brand || BRANDS[0]; f.category.value = p.category; f.card_type.value = p.card_type || 'virtual'; f.issuer_product.value = p.issuer_product;
+      sync(); $('#save').textContent = 'Salvar alterações'; $('#canc').hidden = false; np.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    on('[data-del]', 'onclick', async (el) => { if (!confirm('Remover este produto? Ele sai do catálogo; o histórico de pedidos é mantido.')) return; await api('/admin/products/' + el.dataset.del, { method: 'DELETE' }); toast('Produto removido'); reload(); });
+  }
+  sub('#np', async (e) => {
+    const f = e.target.elements, id = f.pid.value;
+    const body = { kind: f.kind.value, name: f.name.value, description: f.description.value, details: f.details.value, price_cents: Math.round(f.price.value * 100), stock: f.stock.value === '' ? null : +f.stock.value, active: f.pact.value !== '0',
+      brand: f.brand.value, category: f.category.value, card_type: f.card_type.value, issuer_product: f.issuer_product.value };
+    await api('/admin/products' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body }); toast(id ? 'Produto atualizado' : 'Produto cadastrado'); reload();
+  });
   sub('#set', async (e) => { const v = form(e); await api('/admin/settings', { method: 'PUT', body: { commission_percent: +v.commission_percent, min_payout_cents: +v.min_payout_cents } }); toast('Salvo'); });
   sub('#enroll', async (e) => { await api('/affiliate', { method: 'POST', body: form(e) }); reload(); });
   sub('#prof', async (e) => { await api('/me', { method: 'PATCH', body: form(e) }); me = await api('/me'); toast('Perfil atualizado'); });
   sub('#pw', async (e) => { await api('/me/password', { method: 'POST', body: form(e) }); e.target.reset(); toast('Senha alterada'); });
   sub('#dep', async (e) => { const d = await api('/deposits', { method: 'POST', body: { amount_cents: Math.round(form(e).v * 100) }, headers: { 'Idempotency-Key': crypto.randomUUID() } }); pixModal(d); });
+  if (page === 'mix') poll = setInterval(async () => { // saldo e pedidos atualizam sozinhos (emissão em andamento, recarga confirmada)
+    if (document.hidden || !$('#hist')) return;
+    try { me = await api('/me'); $('#bal').textContent = brl(me.balance_cents); $('#hist').innerHTML = mixHist(await api('/orders?kind=mix')); } catch {}
+  }, 6000);
   const b = (id, fn) => { const el = $(id); if (el) el.onclick = act(fn); };
   b('#copy', async (e) => { await navigator.clipboard.writeText(e.target.dataset.l); toast('Link copiado'); });
   b('#payout', async () => { await api('/affiliate/payouts', { method: 'POST' }); toast('Saque solicitado'); reload(); });

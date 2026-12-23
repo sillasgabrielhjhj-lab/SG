@@ -22,4 +22,13 @@ npm test                                                                # PGlite
 ## Observações de segurança
 - Dinheiro em centavos (inteiros); toda escrita financeira é transacional com travas de linha; saldo só muda via `ledger`.
 - Cartões: apenas referência, bandeira, final e validade — nunca PAN/CVV. O contrato em `server/providers.js` é genérico: adapte à API do emissor contratado.
+
+## Pacotes MIX = loja de cartões virtuais e pré-pagos
+Cada produto MIX é um cartão (bandeira, categoria, virtual/pré-pago, **código do produto no emissor**), cadastrado/editado/removido no admin (Produtos). Fluxo da compra (`POST /api/mix/orders`):
+1. Exige emissor configurado, conta ativa e KYC aprovado — checado **antes** de cobrar. Sem emissor, nada é cobrado (503).
+2. Numa transação: cria o pedido "em andamento", baixa o estoque e debita o saldo (`Idempotency-Key` evita cobrança dupla).
+3. Chama o emissor (`POST {CARD_ISSUER_URL}/cards`, `Authorization: Bearer`, `Idempotency-Key: order-<id>`, corpo `{external_user_id, holder_name, product, type}`) e espera `{id, last4, brand, exp_month, exp_year}` — o emissor **deve** ser idempotente.
+4. Sucesso => pedido "Concluído" + cartão vinculado (e comissão de afiliado). Recusa 4xx => estorno automático + estoque devolvido. 5xx/timeout => segue "em andamento" e é reprocessado sozinho (ao abrir o histórico) ou pelo admin (Pedidos → Reprocessar).
+O catálogo recusa números de cartão (Luhn) e a plataforma nunca guarda PAN/CVV. A exibição segura dos dados do cartão ao cliente depende do emissor (página/app hospedado por ele): ajuste `server/providers.js` ao contrato real e ao fluxo de KYC/onboarding dele.
+
 - Limites de tentativas ficam no banco (valem entre instâncias serverless).
