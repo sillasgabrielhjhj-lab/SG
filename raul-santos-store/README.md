@@ -11,6 +11,7 @@ npm test                                                                # PGlite
 ```
 
 ## Deploy na Vercel
+0. A Vercel faz o 1º deploy da *branch de produção* (a principal). Leve este código para ela (merge do PR) ou, em **Settings → Git → Production Branch**, aponte para a branch que o contém.
 1. Importe o repositório e defina **Root Directory = `raul-santos-store`** (framework: Other).
 2. **Storage → Create → Neon (Postgres)** e conecte ao projeto: isso injeta `DATABASE_URL`. O schema é criado sozinho no 1º acesso.
 3. Em **Settings → Environment Variables** (Production): `ADMIN_EMAIL`, `ADMIN_PASSWORD` (apague a senha depois do 1º acesso),
