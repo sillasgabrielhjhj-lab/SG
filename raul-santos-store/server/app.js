@@ -2,7 +2,7 @@ import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, normalize, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError, sha, token, hashPw, checkPw, audit, str, int, limit, cardLike } from './lib.js';
-import { paymentProvider, cardIssuer } from './providers.js';
+import { paymentProvider, cardIssuer, brcode } from './providers.js';
 
 const PUB = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -42,7 +42,7 @@ export function createApp({ db, config }) {
         await ledger(t, d.user_id, d.amount_cents, 'deposit', 'deposit', d.id);
         await audit(t, d.user_id, 'deposit.confirmed', { id: d.id, amount: d.amount_cents });
       }
-    } else if (['cancelled', 'rejected', 'expired'].includes(pr.status)) await t.run("UPDATE deposits SET status='failed' WHERE id=?", [d.id]);
+    } else if (['cancelled', 'rejected', 'expired'].includes(pr.status)) { await t.run("UPDATE deposits SET status='failed' WHERE id=?", [d.id]); await audit(t, d.user_id, 'deposit.failed', { id: d.id, provider_status: pr.status }); }
     return t.get('SELECT * FROM deposits WHERE id=?', [depId]);
   });
   async function reconcile(d) {
@@ -214,12 +214,19 @@ export function createApp({ db, config }) {
     }
     try {
       const r = await pay.createPix({ amountCents: amount, description: 'Recarga RAUL SANTOS STORE', email: c.user.email, reference: ins.id, idempotencyKey: `dep-${ins.id}` });
-      await db.run('UPDATE deposits SET provider_ref=?,qr_code=?,qr_code_base64=?,expires_at=? WHERE id=?', [r.ref, r.qr ?? null, r.qrBase64 ?? null, r.expiresAt ?? null, ins.id]);
-    } catch (e) { await db.run("UPDATE deposits SET status='failed' WHERE id=?", [ins.id]); throw e; }
+      const bc = brcode(r.qr); // nunca mostramos um código que não seja íntegro, do valor pedido e da chave de recebimento configurada
+      const bad = !bc || !bc.crcOk ? 'codigo_invalido' : bc.amountCents !== null && bc.amountCents !== amount ? 'valor_divergente'
+        : config.pixKey && config.pixKeyCheck && bc.key && bc.key.toLowerCase() !== config.pixKey.toLowerCase() ? 'chave_divergente' : null;
+      if (bad) { await db.run("UPDATE deposits SET status='failed',provider_ref=? WHERE id=?", [r.ref, ins.id]); await audit(db, c.user.id, 'deposit.invalid_code', { id: ins.id, reason: bad, key_in_code: bc?.key ?? null }, c.ip); throw new HttpError(502, 'Não foi possível gerar o Pix agora. Tente novamente mais tarde.'); }
+      await db.run('UPDATE deposits SET provider_ref=?,qr_code=?,qr_code_base64=?,expires_at=? WHERE id=?', [r.ref, r.qr, r.qrBase64 ?? null, r.expiresAt ?? null, ins.id]);
+    } catch (e) { await db.run("UPDATE deposits SET status='failed' WHERE id=? AND status='pending'", [ins.id]); throw e; }
     await audit(db, c.user.id, 'deposit.created', { id: ins.id, amount }, c.ip);
     return db.get('SELECT * FROM deposits WHERE id=?', [ins.id]);
   });
-  R('GET', '/api/deposits', true, (c) => db.all('SELECT id,amount_cents,status,created_at,confirmed_at FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 100', [c.user.id]));
+  R('GET', '/api/deposits', true, async (c) => { // ao abrir o histórico, confere no provedor até 3 recargas pendentes (cobre webhook atrasado)
+    for (const p of await db.all("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider_ref IS NOT NULL ORDER BY id DESC LIMIT 3", [c.user.id])) await reconcile(p);
+    return db.all('SELECT id,amount_cents,provider,provider_ref,status,created_at,confirmed_at FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 100', [c.user.id]);
+  });
   R('GET', '/api/deposits/:id', true, async (c) => {
     const d = await db.get('SELECT * FROM deposits WHERE id=? AND user_id=?', [c.params.id, c.user.id]);
     if (!d) throw new HttpError(404, 'Depósito não encontrado');
@@ -232,8 +239,9 @@ export function createApp({ db, config }) {
     const dataId = String(c.url.searchParams.get('data.id') || c.body?.data?.id || '');
     if (!pay.verifyWebhook(dataId, c.headers_in)) { await audit(db, null, 'webhook.bad_signature', null, c.ip); throw new HttpError(401, 'Assinatura inválida'); }
     const pr = await pay.getPayment(dataId); // confirmação direta no provedor: nunca confiamos no corpo do webhook
-    const d = await db.get('SELECT id FROM deposits WHERE provider_ref=?', [pr.ref]);
-    if (d) await confirmDeposit(d.id, pr);
+    const d = await db.get('SELECT id,user_id FROM deposits WHERE provider_ref=?', [pr.ref]);
+    if (d && ['refunded', 'charged_back'].includes(pr.status)) await audit(db, d.user_id, 'deposit.refund_alert', { id: d.id, provider_status: pr.status }); // saldo não é revertido sozinho: o admin decide
+    else if (d) await confirmDeposit(d.id, pr);
     return { ok: true };
   });
 
@@ -328,7 +336,9 @@ export function createApp({ db, config }) {
     if (!(await lease(id, 0))) throw new HttpError(409, 'Pedido não está em andamento');
     await safeFulfil(id); await audit(db, c.user.id, 'admin.order_retry', { id }, c.ip); return cardOrder(id);
   });
-  A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
+  A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.provider,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
+  A('GET', '/api/admin/deposit-stats', () => db.get(`SELECT COALESCE(SUM(amount_cents) FILTER (WHERE status='confirmed'),0)::bigint AS received, COUNT(*) FILTER (WHERE status='confirmed')::int AS approved,
+    COUNT(*) FILTER (WHERE status='pending')::int AS pending, COALESCE(SUM(amount_cents) FILTER (WHERE status='pending'),0)::bigint AS pending_cents, COUNT(*) FILTER (WHERE status='failed')::int AS cancelled, COUNT(*) FILTER (WHERE status='review')::int AS review FROM deposits`));
   A('GET', '/api/admin/payouts', list('SELECT p.*,u.email FROM payouts p JOIN users u ON u.id=p.affiliate_id ORDER BY p.id DESC LIMIT 300'));
   A('PATCH', '/api/admin/payouts/:id', (c) => db.tx(async (t) => {
     const p = await t.get('SELECT * FROM payouts WHERE id=? FOR UPDATE', [c.params.id]);

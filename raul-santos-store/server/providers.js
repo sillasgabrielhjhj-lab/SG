@@ -10,6 +10,15 @@ async function call(base, key, method, path, body, extra = {}) {
   if (!r.ok) throw Object.assign(new HttpError(502, 'Provedor recusou a operação'), { definitive: r.status >= 400 && r.status < 500 && ![408, 425, 429].includes(r.status) }); // 4xx = recusa; 5xx/timeout = resultado incerto
   return data;
 }
+// BR Code (Pix copia e cola, EMV): confere CRC16, valor (tag 54) e chave estática (tag 26/01) do código devolvido pelo provedor. null = malformado.
+export function brcode(code) {
+  const b = Buffer.from(String(code || ''), 'utf8');
+  const tlv = (buf) => { const m = {}; for (let i = 0; i < buf.length;) { const n = +buf.toString('latin1', i + 2, i + 4); if (!/^\d{2}$/.test(buf.toString('latin1', i, i + 2)) || !Number.isInteger(n) || i + 4 + n > buf.length) return null; m[buf.toString('latin1', i, i + 2)] = buf.toString('utf8', i + 4, i + 4 + n); i += 4 + n; } return m; };
+  const t = tlv(b); if (!t || b.length < 8 || b.toString('latin1', b.length - 8, b.length - 4) !== '6304') return null;
+  let crc = 0xffff; for (const ch of b.subarray(0, b.length - 4)) { crc ^= ch << 8; for (let k = 0; k < 8; k++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff; }
+  const acc = tlv(Buffer.from(t['26'] || '')) || {};
+  return { crcOk: crc.toString(16).toUpperCase().padStart(4, '0') === t['63'].toUpperCase(), key: acc['01'] || null, amountCents: t['54'] ? Math.round(parseFloat(t['54']) * 100) : null };
+}
 // Pagamentos: Mercado Pago (Pix). Sem MP_ACCESS_TOKEN a recarga fica indisponível (nada é simulado).
 export function paymentProvider(cfg) {
   const { token, webhookSecret, apiBase } = cfg.mp;

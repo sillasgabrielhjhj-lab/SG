@@ -8,13 +8,18 @@ import { createApp } from '../server/app.js';
 import { loadConfig, bootstrapAdmin } from '../server/config.js';
 
 // Doubles de teste dos serviços externos (provedor Pix e emissor). Só existem aqui, nunca no produto.
+const PIXKEY = '9ee12be2-36d8-4f92-b79d-3013919a06f2'; let pixMode = 'ok'; // pixMode: ok | wrongkey | wrongamount | badcrc | nocode
+const crc16 = (x) => { let c = 0xffff; for (const ch of Buffer.from(x)) { c ^= ch << 8; for (let k = 0; k < 8; k++) c = c & 0x8000 ? ((c << 1) ^ 0x1021) & 0xffff : (c << 1) & 0xffff; } return c.toString(16).toUpperCase().padStart(4, '0'); };
+const tl = (id, v) => id + String(v.length).padStart(2, '0') + v;
+const br = (key, amount) => { const q = tl('00', '01') + tl('26', tl('00', 'br.gov.bcb.pix') + tl('01', key)) + tl('52', '0000') + tl('53', '986') + tl('54', amount.toFixed(2)) + tl('58', 'BR') + tl('59', 'RAUL SANTOS STORE') + tl('60', 'SAO PAULO') + tl('62', tl('05', '***')) + '6304'; return q + crc16(q); };
+const pixCode = (amount) => { if (pixMode === 'nocode') return undefined; const c = br(pixMode === 'wrongkey' ? 'aaaaaaaa-0000-4000-8000-000000000000' : PIXKEY, pixMode === 'wrongamount' ? amount + 1 : amount); return pixMode === 'badcrc' ? c.slice(0, -1) + (c.endsWith('0') ? '1' : '0') : c; };
 const payments = new Map(), idem = new Map(), cardReqs = []; let nextId = 1000, issued = 0, issuerMode = 'ok'; // issuerMode: ok | refuse (422) | down (503)
 const listen = (h) => new Promise((r) => { const s = http.createServer(h); s.listen(0, () => r(s)); });
 const jsonBody = async (req) => { let b = ''; for await (const c of req) b += c; return b ? JSON.parse(b) : {}; };
 const ext = await listen(async (req, res) => {
   const out = (o, st = 200) => { res.writeHead(st, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
   if (req.method === 'POST' && req.url === '/v1/payments') { const b = await jsonBody(req); const id = nextId++; payments.set(String(id), { id, status: 'pending', transaction_amount: b.transaction_amount, external_reference: b.external_reference });
-    return out({ ...payments.get(String(id)), date_of_expiration: null, point_of_interaction: { transaction_data: { qr_code: 'PIX-' + id, qr_code_base64: 'AAAA' } } }, 201); }
+    return out({ ...payments.get(String(id)), date_of_expiration: null, point_of_interaction: { transaction_data: { qr_code: pixCode(b.transaction_amount), qr_code_base64: 'AAAA' } } }, 201); }
   const m = req.url.match(/^\/v1\/payments\/(\d+)$/); if (m && payments.has(m[1])) return out(payments.get(m[1]));
   if (req.method === 'POST' && req.url === '/cards') {
     cardReqs.push(await jsonBody(req));
@@ -32,7 +37,7 @@ const SECRET = 'whsec';
 // Por padrão roda em Postgres embutido (PGlite). TEST_DATABASE_URL=postgres://... roda num Postgres real (APAGA o schema public!).
 const TEST_URL = process.env.TEST_DATABASE_URL || '';
 if (TEST_URL) { const c = new pg.Client({ connectionString: TEST_URL }); await c.connect(); await c.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public'); await c.end(); }
-const cfg = { ...loadConfig({ DATABASE_URL: TEST_URL, DB_PATH: 'memory://', ADMIN_EMAIL: 'admin@t.com', ADMIN_PASSWORD: 'senha-admin-123', MP_ACCESS_TOKEN: 'tok', MP_WEBHOOK_SECRET: SECRET, MP_API_BASE: base, CARD_ISSUER_URL: base, CARD_ISSUER_KEY: 'k', REGISTER_LIMIT_PER_HOUR: '1000' }) };
+const cfg = { ...loadConfig({ DATABASE_URL: TEST_URL, DB_PATH: 'memory://', ADMIN_EMAIL: 'admin@t.com', ADMIN_PASSWORD: 'senha-admin-123', MP_ACCESS_TOKEN: 'tok', MP_WEBHOOK_SECRET: SECRET, PIX_KEY: PIXKEY, MP_API_BASE: base, CARD_ISSUER_URL: base, CARD_ISSUER_KEY: 'k', REGISTER_LIMIT_PER_HOUR: '1000' }) };
 const db = await openDb(cfg); await bootstrapAdmin(db, cfg);
 const srv = await listen(createApp({ db, config: cfg })); const API = `http://127.0.0.1:${srv.address().port}/api`;
 after(async () => { srv.close(); ext.close(); await db.close(); });
@@ -235,4 +240,47 @@ test('formato Vercel: api/index.js com req.body já parseado (só com Postgres r
   assert.equal((await me.json()).role, 'admin');
   assert.equal((await fetch(url + '/inexistente')).status, 404);
   s.close();
+});
+
+test('Pix: o código devolvido é conferido (CRC, valor e chave de recebimento) antes de ser exibido', async () => {
+  const { brcode } = await import('../server/providers.js');
+  // exemplo oficial do Manual do Pix (BACEN): CRC 1D3D
+  assert.deepEqual(brcode('00020126580014br.gov.bcb.pix0136123e4567-e12b-12d1-a456-4266554400005204000053039865802BR5913Fulano de Tal6008BRASILIA62070503***63041D3D'), { crcOk: true, key: '123e4567-e12b-12d1-a456-426655440000', amountCents: null });
+  assert.equal(brcode('lixo'), null);
+  const u = await mk('chave@t.com'); let n = 0;
+  for (const [mode, why] of [['wrongkey', 'chave_divergente'], ['wrongamount', 'valor_divergente'], ['badcrc', 'codigo_invalido'], ['nocode', 'codigo_invalido']]) {
+    pixMode = mode; const r = await u.call('POST', '/deposits', { amount_cents: 1500 }, { 'Idempotency-Key': 'k-bad-' + mode });
+    assert.equal(r.status, 502, mode); assert.equal(JSON.stringify(r.data).includes(PIXKEY), false, 'não vaza a chave');
+    const lg = (await admin.call('GET', '/admin/logs')).data.find((l) => l.action === 'deposit.invalid_code' && String(l.meta ?? l.details ?? '').includes(why)); assert.ok(lg, 'log ' + why); n++;
+  }
+  pixMode = 'ok';
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM deposits WHERE user_id=(SELECT id FROM users WHERE email='chave@t.com') AND status='failed'")).n, n);
+  assert.equal((await u.call('GET', '/deposits')).data.filter((x) => x.status === 'pending').length, 0, 'nada pendente, nada exibido');
+  assert.equal((await u.call('POST', '/deposits', { amount_cents: 1500 }, { 'Idempotency-Key': 'k-ok-chave' })).status, 200);
+});
+test('Pix ponta a ponta: QR + copia e cola, histórico, aprovação única, cancelada, estorno e painel admin', async () => {
+  const s0 = (await admin.call('GET', '/admin/deposit-stats')).data, u = await mk('e2e@t.com');
+  const a = (await u.call('POST', '/deposits', { amount_cents: 4000 }, { 'Idempotency-Key': 'k-e2e-0001' })).data;
+  assert.equal(a.status, 'pending'); assert.ok(a.qr_code.startsWith('000201')); assert.ok(a.qr_code_base64); assert.equal(a.amount_cents, 4000); assert.ok(a.id);
+  assert.equal(await bal(u), 0, 'abrir o QR não credita');
+  assert.equal((await u.call('GET', '/deposits/' + a.id)).data.status, 'pending'); assert.equal(await bal(u), 0, 'consultar não credita');
+  let h = (await u.call('GET', '/deposits')).data; assert.deepEqual(Object.keys(h[0]).sort(), ['amount_cents', 'confirmed_at', 'created_at', 'id', 'provider', 'provider_ref', 'status']);
+  const s1 = (await admin.call('GET', '/admin/deposit-stats')).data; assert.equal(s1.pending, s0.pending + 1);
+  // aprovado no provedor: o webhook autenticado credita; a conferência ao abrir o histórico também, sem duplicar
+  payments.get(a.provider_ref).status = 'approved';
+  await Promise.all([webhook(a.provider_ref), u.call('GET', '/deposits'), u.call('GET', '/deposits/' + a.id), webhook(a.provider_ref)]);
+  assert.equal(await bal(u), 4000); assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM ledger WHERE type='deposit' AND ref_id=?", [a.id])).n, 1);
+  await assert.rejects(db.run("INSERT INTO ledger(user_id,type,amount_cents,balance_after,ref_type,ref_id) VALUES(?,'deposit',4000,8000,'deposit',?)", [a.user_id, a.id]), 'o banco recusa crédito duplicado');
+  assert.equal((await db.get('SELECT balance_cents FROM users WHERE id=?', [a.user_id])).balance_cents, 4000);
+  // cancelada/expirada no provedor
+  const b = (await u.call('POST', '/deposits', { amount_cents: 600 }, { 'Idempotency-Key': 'k-e2e-0002' })).data; payments.get(b.provider_ref).status = 'cancelled'; await webhook(b.provider_ref);
+  assert.equal((await u.call('GET', '/deposits/' + b.id)).data.status, 'failed'); assert.equal(await bal(u), 4000);
+  // estorno depois de aprovado: alerta para o admin, saldo não muda sozinho
+  payments.get(a.provider_ref).status = 'refunded'; await webhook(a.provider_ref); assert.equal(await bal(u), 4000);
+  const acts = (await admin.call('GET', '/admin/logs')).data.map((l) => l.action); for (const x of ['deposit.created', 'deposit.confirmed', 'deposit.failed', 'deposit.refund_alert']) assert.ok(acts.includes(x), x);
+  const s2 = (await admin.call('GET', '/admin/deposit-stats')).data;
+  assert.equal(Number(s2.received), Number(s0.received) + 4000); assert.equal(s2.approved, s0.approved + 1); assert.equal(s2.cancelled, s0.cancelled + 1); assert.equal(s2.pending, s0.pending);
+  const all = (await admin.call('GET', '/admin/deposits')).data; const row = all.find((x) => x.id === a.id);
+  assert.equal(row.email, 'e2e@t.com'); assert.equal(row.provider, 'mercadopago'); assert.equal(row.status, 'confirmed'); assert.ok(row.confirmed_at);
+  assert.equal((await u.call('GET', '/admin/deposit-stats')).status, 403, 'cliente não vê o painel');
 });

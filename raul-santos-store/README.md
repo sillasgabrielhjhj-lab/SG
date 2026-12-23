@@ -32,3 +32,13 @@ Cada produto MIX é um cartão (bandeira, categoria, virtual/pré-pago, **códig
 O catálogo recusa números de cartão (Luhn) e a plataforma nunca guarda PAN/CVV. A exibição segura dos dados do cartão ao cliente depende do emissor (página/app hospedado por ele): ajuste `server/providers.js` ao contrato real e ao fluxo de KYC/onboarding dele.
 
 - Limites de tentativas ficam no banco (valem entre instâncias serverless).
+
+## Recarga via Pix (Mercado Pago)
+Cliente informa o valor (R$ 5 a 5.000) → `POST /api/deposits` (com `Idempotency-Key`) cria a cobrança no provedor → a tela mostra **QR Code**, **copia e cola**, botão *Copiar código Pix*, pedido `RS-000123` e **AGUARDANDO PAGAMENTO** → o provedor avisa o webhook → **PAGAMENTO APROVADO**, saldo creditado e notificação na tela.
+- **Saldo só após confirmação legítima.** O webhook (assinatura HMAC `x-signature` + `MP_WEBHOOK_SECRET`) é só um gatilho: o servidor consulta o pagamento na API do provedor e confere status `approved` e valor idêntico ao do pedido (valor diferente => "Em análise", sem crédito). Abrir o QR, dizer que pagou ou consultar o status não credita. Como rede de segurança, abrir a página Recarga reconfere até 3 recargas pendentes.
+- **Crédito único.** `pending → confirmed` com trava de linha e índice único no `ledger` (`ux_led_dep`): o banco recusa um 2º crédito do mesmo pedido, mesmo com webhooks repetidos ou simultâneos.
+- **Chave Pix de recebimento** (`PIX_KEY`, padrão `9ee12be2-36d8-4f92-b79d-3013919a06f2`). Quem recebe é a conta do provedor dona do token. Todo código devolvido é validado (CRC16, valor e chave embutida) **antes** de aparecer; se a chave do código não for a configurada, a recarga é recusada (log `deposit.invalid_code`; o cliente não vê a chave). O Mercado Pago não deixa escolher a chave por cobrança: ela precisa ser da conta MP do token. Se a chave for de outro banco, é preciso o provedor/Pix API dessa instituição (adaptar `server/providers.js`). `PIX_KEY_CHECK=off` desliga a conferência (só se o código trouxer outra chave da mesma conta).
+- **Estorno depois de aprovado** gera o log `deposit.refund_alert`; o saldo não é revertido sozinho (decisão do admin).
+- Admin → **Recargas**: total recebido, aprovadas, pendentes (qtd e valor), canceladas, em análise e histórico completo. Todo crédito fica no `ledger` e nos Logs.
+- Configurar: Mercado Pago → *Suas integrações* → copie o **Access Token de produção** (`MP_ACCESS_TOKEN`) → *Webhooks*: URL `https://SEU-DOMINIO/api/webhooks/mercadopago`, evento **Pagamentos**, copie a chave secreta (`MP_WEBHOOK_SECRET`).
+- Testes de ponta a ponta (provedor simulado, só nos testes): `npm test`.

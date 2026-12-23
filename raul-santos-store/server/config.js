@@ -11,6 +11,7 @@ export function loadConfig(e = process.env) {
     commissionPercent: Number(e.COMMISSION_PERCENT ?? 10), minPayout: Number(e.MIN_PAYOUT_CENTS ?? 2000),
     minDeposit: 500, maxDeposit: 500000, regLimit: Number(e.REGISTER_LIMIT_PER_HOUR ?? 10),
     mp: { token: e.MP_ACCESS_TOKEN, webhookSecret: e.MP_WEBHOOK_SECRET, apiBase: e.MP_API_BASE || 'https://api.mercadopago.com' },
+    pixKey: (e.PIX_KEY || '').trim(), pixKeyCheck: e.PIX_KEY_CHECK !== 'off', // chave Pix de recebimento; confere o código devolvido pelo provedor
     issuer: { url: (e.CARD_ISSUER_URL || '').replace(/\/$/, ''), key: e.CARD_ISSUER_KEY },
   };
 }

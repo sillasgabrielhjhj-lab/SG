@@ -3,7 +3,7 @@ import pg from 'pg';
 pg.types.setTypeParser(20, Number); // int8 -> number (ids, contagens, centavos)
 pg.types.setTypeParser(1700, Number); // numeric -> number
 
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,
  role TEXT NOT NULL DEFAULT 'user' CHECK(role IN('user','admin')),status TEXT NOT NULL DEFAULT 'active' CHECK(status IN('active','blocked')),
@@ -36,6 +36,7 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS brand TEXT NOT NULL DEFAULT '',ADD
  ADD COLUMN IF NOT EXISTS issuer_product TEXT NOT NULL DEFAULT '',ADD COLUMN IF NOT EXISTS deleted INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_key ON orders(user_id,client_key);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_led_dep ON ledger(ref_id) WHERE type='deposit';
 ALTER TABLE cards ADD COLUMN IF NOT EXISTS order_id BIGINT UNIQUE REFERENCES orders(id);`;
 
 const toPg = (sql) => { let i = 0; return sql.replace(/\?/g, () => `$${++i}`); }; // mantém SQL com "?" e converte para $1..$n

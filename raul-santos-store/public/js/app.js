@@ -3,6 +3,9 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const brl = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const dt = (s) => (s ? new Date(s).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
 const ST = { pending: 'Pendente', processing: 'Em andamento', completed: 'Concluído', cancelled: 'Cancelado', confirmed: 'Confirmado', failed: 'Falhou', review: 'Em análise', active: 'Ativa', blocked: 'Bloqueada', requested: 'Solicitado', paid: 'Pago', rejected: 'Rejeitado', available: 'Disponível', approved: 'Aprovado', none: 'Não verificado', frozen: 'Congelado' };
+const DS = { pending: 'Aguardando pagamento', confirmed: 'Pagamento aprovado', failed: 'Cancelada', review: 'Em análise' }; // status de recarga
+const dtag = (s) => `<span class="tag ${esc(s)}">${esc(DS[s] || s)}</span>`;
+const rid = (id) => 'RS-' + String(id).padStart(6, '0');
 const tag = (s) => `<span class="tag ${esc(s)}">${esc(ST[s] || s)}</span>`;
 let me = null, poll;
 
@@ -104,9 +107,11 @@ async function afiliados() {
 async function recarga() {
   const ds = await api('/deposits');
   return `<div class="grid g2"><div class="card"><h2>Recarga via Pix</h2>${me.payments_enabled ? '' : '<div class="notice">Provedor de pagamentos ainda não configurado. Recargas indisponíveis até o administrador configurar as credenciais.</div>'}
-  <p class="mut">Saldo atual: <b>${brl(me.balance_cents)}</b>. O saldo só é creditado após a confirmação do pagamento pelo provedor.</p>
-  <form id="dep"><label>Valor (R$)</label><input name="v" type="number" min="5" max="5000" step="0.01" required><p><button class="btn" ${me.payments_enabled ? '' : 'disabled'}>Gerar Pix</button></p></form></div>
-  <div class="card"><h3>Histórico de depósitos</h3>${table([['#', (r) => r.id], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Criado', (r) => dt(r.created_at)], ['Confirmado', (r) => dt(r.confirmed_at)]], ds)}</div></div>`;
+  <p class="mut">Saldo atual: <b id="bal">${brl(me.balance_cents)}</b>. O saldo só é creditado após a confirmação do pagamento pelo provedor.</p>
+  <form id="dep"><label>Quanto deseja adicionar? (R$ 5,00 a R$ 5.000,00)</label><input name="v" type="number" min="5" max="5000" step="0.01" required placeholder="0,00">
+  <p class="tags">${[10, 25, 50, 100, 200].map((v) => `<button type="button" class="btn ghost sm" data-q="${v}">R$ ${v}</button>`).join('')}</p><p><button class="btn" ${me.payments_enabled ? '' : 'disabled'}>Gerar QR Code Pix</button></p></form></div>
+  <div class="card"><h3>Histórico de recargas</h3>${table([['Pedido', (r) => `<span style="white-space:nowrap">${rid(r.id)}</span>`], ['ID da transação', (r) => esc(r.provider_ref || '—')], ['Valor', (r) => brl(r.amount_cents)], ['Método', () => 'Pix'], ['Status', (r) => dtag(r.status)], ['Data', (r) => dt(r.created_at)],
+    ['', (r) => (r.status === 'pending' ? `<button class="btn ghost sm" data-pix="${r.id}">Ver Pix</button>` : '')]], ds)}</div></div>`;
 }
 
 async function perfil() {
@@ -124,7 +129,7 @@ async function perfil() {
 async function admin() {
   const t = sessionStorage.getItem('at') || 'summary';
   const tabs = ['summary', 'users', 'products', 'orders', 'deposits', 'payouts', 'cards', 'logs', 'settings'];
-  const N = { summary: 'Resumo', users: 'Usuários', products: 'Produtos', orders: 'Pedidos', deposits: 'Depósitos', payouts: 'Saques', cards: 'Cartões', logs: 'Logs', settings: 'Config' };
+  const N = { summary: 'Resumo', users: 'Usuários', products: 'Produtos', orders: 'Pedidos', deposits: 'Recargas', payouts: 'Saques', cards: 'Cartões', logs: 'Logs', settings: 'Config' };
   const d = await api('/admin/' + t); let body = '';
   if (t === 'summary') body = `<div class="grid g4">${[['Usuários', d.users], ['Saldos em conta', brl(d.balances)], ['Depósitos confirmados', brl(d.deposits)], ['Vendas', brl(d.sales)], ['MIX em aberto', d.open_mix], ['Saques pendentes', d.open_payouts], ['KYC pendentes', d.kyc_pending]].map(([k, v]) => `<div class="card kpi"><small>${k}</small><div class="v">${v}</div></div>`).join('')}</div>`;
   if (t === 'users') body = table([['#', (r) => r.id], ['Nome', (r) => esc(r.name)], ['E-mail', (r) => esc(r.email)], ['Saldo', (r) => brl(r.balance_cents)], ['Conta', (r) => tag(r.status)], ['KYC', (r) => tag(r.kyc_status)],
@@ -138,7 +143,11 @@ async function admin() {
       ['', (r) => `<button class="btn ghost sm" data-edit='${esc(JSON.stringify(r))}'>Editar</button> <button class="btn ghost sm" data-p='${esc(JSON.stringify({ ...r, active: !r.active }))}'>${r.active ? 'Desativar' : 'Ativar'}</button> <button class="btn ghost sm" data-del="${r.id}">Remover</button>`]], d);
   if (t === 'orders') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Item', (r) => esc(r.product_name) + ' ×' + r.qty], ['Total', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)],
     ['', (r) => (r.status === 'processing' ? `<button class="btn sm" data-retry="${r.id}">Reprocessar</button> <button class="btn ghost sm" data-o="${r.id}" data-s="cancelled" data-cf="Cancelar e estornar o cliente? Faça isso só se o emissor NÃO emitiu o cartão.">Cancelar</button>` : '')]], d);
-  if (t === 'deposits') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Ref. provedor', (r) => esc(r.provider_ref || '—')], ['Data', (r) => dt(r.created_at)]], d);
+  if (t === 'deposits') {
+    const s = await api('/admin/deposit-stats');
+    body = `<div class="grid g4">${[['Total recebido', brl(s.received)], ['Recargas aprovadas', s.approved], ['Recargas pendentes', `${s.pending} · ${brl(s.pending_cents)}`], ['Recargas canceladas', s.cancelled], ['Em análise', s.review]].map(([k, v]) => `<div class="card kpi"><small>${k}</small><div class="v">${v}</div></div>`).join('')}</div>`
+      + table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Método', (r) => 'Pix · ' + (r.provider === 'mercadopago' ? 'Mercado Pago' : esc(r.provider))], ['Status', (r) => dtag(r.status)], ['ID da transação', (r) => esc(r.provider_ref || '—')], ['Criada', (r) => dt(r.created_at)], ['Aprovada', (r) => dt(r.confirmed_at)]], d);
+  }
   if (t === 'payouts') body = table([['#', (r) => r.id], ['Afiliado', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Pix', (r) => esc(r.pix_key)], ['Status', (r) => tag(r.status)],
     ['', (r) => (r.status === 'requested' ? `<button class="btn sm" data-pay="${r.id}" data-s="paid">Marcar pago</button> <button class="btn ghost sm" data-pay="${r.id}" data-s="rejected">Rejeitar</button>` : dt(r.processed_at))]], d);
   if (t === 'cards') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Cartão', (r) => esc(r.brand || '') + ' •••• ' + esc(r.last4)], ['Status', (r) => tag(r.status)],
@@ -192,6 +201,8 @@ function bind(page) {
   sub('#prof', async (e) => { await api('/me', { method: 'PATCH', body: form(e) }); me = await api('/me'); toast('Perfil atualizado'); });
   sub('#pw', async (e) => { await api('/me/password', { method: 'POST', body: form(e) }); e.target.reset(); toast('Senha alterada'); });
   sub('#dep', async (e) => { const d = await api('/deposits', { method: 'POST', body: { amount_cents: Math.round(form(e).v * 100) }, headers: { 'Idempotency-Key': crypto.randomUUID() } }); pixModal(d); });
+  on('[data-q]', 'onclick', (el) => { $('#dep [name=v]').value = el.dataset.q; });
+  on('[data-pix]', 'onclick', async (el) => pixModal(await api('/deposits/' + el.dataset.pix)));
   if (page === 'mix') poll = setInterval(async () => { // saldo e pedidos atualizam sozinhos (emissão em andamento, recarga confirmada)
     if (document.hidden || !$('#hist')) return;
     try { me = await api('/me'); $('#bal').textContent = brl(me.balance_cents); $('#hist').innerHTML = mixHist(await api('/orders?kind=mix')); } catch {}
@@ -205,13 +216,21 @@ function bind(page) {
 
 function pixModal(d) {
   const m = document.createElement('div'); m.className = 'modal';
-  m.innerHTML = `<div class="card"><h3>Pague com Pix · ${brl(d.amount_cents)}</h3>${d.qr_code_base64 ? `<img alt="QR Code Pix" style="width:220px;background:#fff;padding:8px;border-radius:10px" src="data:image/png;base64,${esc(d.qr_code_base64)}">` : ''}
-  <p class="mut">Pix copia e cola:</p><code>${esc(d.qr_code || '')}</code><p id="ps" class="mut">Aguardando confirmação do pagamento…</p><button class="btn ghost" id="x">Fechar</button></div>`;
+  m.innerHTML = `<div class="card pix"><div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem"><h3>Pague com Pix · ${brl(d.amount_cents)}</h3><button class="btn ghost sm" id="x">Fechar</button></div><p class="mut">Pedido <b>${rid(d.id)}</b></p><div id="pst" class="stbar wait">AGUARDANDO PAGAMENTO</div>
+  <div id="pb">${d.qr_code_base64 ? `<img alt="QR Code Pix" src="data:image/png;base64,${esc(d.qr_code_base64)}">` : ''}<p class="mut">Pix copia e cola:</p><code id="pc">${esc(d.qr_code || '')}</code>
+  <p><button class="btn" id="cp">COPIAR CÓDIGO PIX</button></p><p class="mut">O saldo é liberado automaticamente quando o provedor confirmar o pagamento.</p></div></div>`;
   document.body.append(m);
-  const stop = () => { clearInterval(iv); m.remove(); route(); };
+  const t0 = Date.now(), stop = () => { clearInterval(iv); m.remove(); route(); };
   const iv = setInterval(async () => {
-    try { const s = await api('/deposits/' + d.id); if (s.status !== 'pending') { me = await api('/me'); toast(s.status === 'confirmed' ? 'Pagamento confirmado! Saldo atualizado.' : 'Pagamento não concluído', s.status !== 'confirmed'); stop(); } } catch {}
+    if (Date.now() - t0 > 12e5) return clearInterval(iv); // após 20 min o histórico passa a conferir sozinho
+    try {
+      const s = await api('/deposits/' + d.id); if (s.status === 'pending') return;
+      clearInterval(iv); me = await api('/me'); const ok = s.status === 'confirmed', st = $('#pst', m);
+      st.className = 'stbar ' + (ok ? 'ok' : 'no'); st.textContent = ok ? 'PAGAMENTO APROVADO' : s.status === 'review' ? 'EM ANÁLISE' : 'PAGAMENTO CANCELADO'; $('#pb', m).hidden = true;
+      toast(ok ? `Pagamento aprovado! ${brl(s.amount_cents)} adicionados ao saldo.` : 'Pagamento não concluído', !ok); route();
+    } catch {}
   }, 4000);
+  $('#cp', m).onclick = async () => { try { await navigator.clipboard.writeText(d.qr_code); toast('Código Pix copiado!'); } catch { const r = document.createRange(); r.selectNodeContents($('#pc', m)); getSelection().removeAllRanges(); getSelection().addRange(r); toast('Selecione o código e copie', true); } };
   $('#x', m).onclick = stop;
 }
 boot();
