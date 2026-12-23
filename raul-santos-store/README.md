@@ -3,6 +3,13 @@
 Plataforma com painel, unidades, pacotes MIX, afiliados, recarga Pix, cartões via emissor autorizado e painel admin.
 Backend Node (sem framework) + **PostgreSQL**; front-end estático em `public/`.
 
+## Estrutura atual do site (simplificada)
+- **Entrada:** login e cadastro de clientes (cada um com a sua conta, sessão protegida).
+- **Cliente:** *Produtos* (vitrine única por categoria, compra com saldo), *Recarga* (valor → QR Code Pix → copiar código → histórico) e *Meus pedidos* (status e conteúdo entregue).
+- **Administrador (3 opções):** *Recargas* (pagamentos, saldo dos clientes e a chave Pix), *Produtos* (nome, descrição, preço, categoria e disponibilidade; editar e excluir) e *Pedidos* (compras, entrega manual e cancelamento com reembolso).
+- Os outros módulos (afiliados, KYC, cartões do emissor, logs, painel) saíram da tela, mas as rotas e as tabelas do banco continuam, então nenhum dado foi apagado. Os trechos abaixo sobre essas páginas descrevem o que existe no servidor.
+- Confirmação **automática** de pagamento exige um provedor (`MP_ACCESS_TOKEN` + `MP_WEBHOOK_SECRET`, Mercado Pago). Sem provedor vale a chave Pix do admin e o admin confirma cada recebimento em *Recargas*.
+
 ## Rodar localmente
 ```bash
 npm install
