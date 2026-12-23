@@ -121,7 +121,7 @@ test('MIX/admin: cadastro de cartão valida os campos, recusa número de cartão
   assert.deepEqual([p.brand, p.category, p.card_type, p.price_cents, p.stock, p.available], ['Mastercard', 'Black', 'prepaid', 5000, 3, true]); assert.equal('issuer_product' in p, false);
   assert.equal((await admin.call('PUT', '/admin/products/' + id, card({ name: 'MC Black', brand: 'Mastercard', category: 'Black', card_type: 'prepaid', price_cents: 6000, stock: 0 }))).status, 200);
   const q = (await list()).find((x) => x.id === id); assert.deepEqual([q.price_cents, q.available], [6000, false], 'estoque zerado = indisponível');
-  assert.equal((await admin.call('PUT', '/admin/products/' + id, { kind: 'unit', name: 'Unidade X', price_cents: 100 })).status, 404, 'o tipo não muda');
+  assert.equal((await admin.call('PUT', '/admin/products/' + id, { kind: 'unit', name: 'Unidade X', price_cents: 100 })).status, 200, 'cartão antigo vira produto de entrega manual'); assert.equal((await list()).some((x) => x.id === id), false, 'sai da lista de cartões');
   assert.equal((await admin.call('DELETE', '/admin/products/' + id)).status, 200);
   assert.equal((await list()).some((x) => x.id === id), false); assert.equal((await admin.call('GET', '/admin/products')).data.some((x) => x.id === id), false);
   assert.equal((await u.call('POST', '/admin/products', card())).status, 403);
@@ -440,8 +440,20 @@ test('Pacote MIX digital: aparece sem emissor, compra com saldo, entrega manual 
   assert.equal(await at('mix'), true); assert.equal(await at('unit'), false);
   assert.equal((await admin.call('PUT', '/admin/products/' + pid, { ...pk, kind: 'unit', manual: false })).status, 200); assert.equal(await at('unit'), true); assert.equal(await at('mix'), false);
   assert.equal((await admin.call('PUT', '/admin/products/' + pid, pk)).status, 200); assert.equal(await at('mix'), true); assert.equal(await at('unit'), false);
-  assert.equal((await admin.call('PUT', '/admin/products/' + pid, card())).status, 404, 'produto de entrega manual não vira cartão');
-  assert.equal((await admin.call('PUT', '/admin/products/' + cid, pk)).status, 404, 'cartão não vira entrega manual');
+  // vitrine única (GET /products sem kind): entrega manual com categoria e disponibilidade; cartão do emissor e removidos ficam de fora
+  const mkp = async (o) => (await admin.call('POST', '/admin/products', { kind: 'unit', price_cents: 1990, ...o })).data.id;
+  const ebook = await mkp({ name: 'Ebook Pro', description: 'PDF', category: 'Livros' }), off = await mkp({ name: 'Sem estoque', active: false }), gone = await mkp({ name: 'Removido' });
+  await admin.call('DELETE', '/admin/products/' + gone);
+  const all = (await u.call('GET', '/products')).data, by = (id) => all.find((x) => x.id === id);
+  assert.equal(by(ebook).category, 'Livros'); assert.equal(by(ebook).available, true); assert.equal(by(off).available, false); assert.equal(by(gone), undefined); assert.equal(by(cid), undefined, 'cartão do emissor não entra na vitrine'); assert.ok(by(pid));
+  assert.equal((await u.call('POST', '/orders', { product_id: off }, K())).status, 404, 'indisponível não se compra');
+  // cartão antigo pode ser convertido em produto de entrega manual (sem anunciar cartão) e passa a aparecer na vitrine
+  assert.equal((await admin.call('PUT', '/admin/products/' + cid, { ...pk, name: 'Cartão Visa Gold virtual', kind: 'unit' })).status, 400);
+  assert.equal((await admin.call('PUT', '/admin/products/' + cid, { ...pk, name: 'Curso Completo', kind: 'unit', category: 'Cursos' })).status, 200);
+  const cv = await db.get('SELECT kind,issuer_product,brand,category FROM products WHERE id=?', [cid]); assert.deepEqual([cv.kind, cv.issuer_product, cv.brand, cv.category], ['unit', '', '', 'Cursos']); assert.ok((await u.call('GET', '/products')).data.some((x) => x.id === cid));
+  // a chave Pix pode ser salva sozinha (sem os campos de afiliados) e o nome/cidade já salvos não voltam ao padrão
+  const sv = (await admin.call('GET', '/admin/settings')).data;
+  assert.equal((await admin.call('PUT', '/admin/settings', { pix_key: sv.pix_key })).status, 200); const sv2 = (await admin.call('GET', '/admin/settings')).data; assert.deepEqual([sv2.pix_key, sv2.pix_name, sv2.pix_city, sv2.commission_percent], [sv.pix_key, sv.pix_name, sv.pix_city, sv.commission_percent]);
   assert.equal((await admin.call('PUT', '/admin/products/' + pid, { ...pk, kind: 'unit', manual: false, description: 'Cartão Visa Gold com limite' })).status, 400);
   assert.equal((await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Black Mastercard', price_cents: 100 })).status, 400);
   } finally { off.close(); }

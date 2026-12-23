@@ -176,6 +176,8 @@ export function createApp({ db, config }) {
   });
   R('GET', '/api/products', true, async (c) => {
     const kind = c.url.searchParams.get('kind');
+    if (!kind) return (await db.all("SELECT id,name,description,details,price_cents,category,stock,active FROM products WHERE deleted=0 AND issuer_product='' ORDER BY category,id DESC"))
+      .map(({ active, ...p }) => ({ ...p, available: Number(active) === 1 && (p.stock === null || p.stock > 0) }));
     if (!['unit', 'mix'].includes(kind)) throw new HttpError(400, 'kind inválido');
     return (await db.all("SELECT id,kind,name,description,details,price_cents,stock,brand,category,card_type,(issuer_product='') AS manual FROM products WHERE active=1 AND deleted=0 AND kind=? ORDER BY id DESC", [kind]))
       .filter((p) => kind !== 'mix' || p.manual || issuer.enabled) // cartão só aparece quando o emissor autorizado está ligado; pacote digital sempre
@@ -355,21 +357,21 @@ export function createApp({ db, config }) {
     if (!['unit', 'mix'].includes(b.kind)) throw new HttpError(400, 'kind inválido');
     const pack = b.kind === 'mix' && b.manual === true, card = b.kind === 'mix' && !pack; // pack = pacote digital (sem código de emissor): compra com saldo e entrega manual
     const name = str(b.name, 2, 120, 'Nome'), desc = String(b.description ?? '').slice(0, 500), det = String(b.details ?? '').slice(0, 4000);
-    if (cardLike(`${name} ${desc} ${det}`)) throw new HttpError(400, 'O catálogo não aceita números de cartão');
-    if (!card && CARD_AD.test(`${name} ${desc} ${det}`)) throw new HttpError(400, 'Produto de entrega manual não pode anunciar cartão bancário, limite ou credencial financeira. Cartões só pelo emissor autorizado.');
+    const cat = card ? str(b.category, 2, 40, 'Categoria') : String(b.category ?? '').trim().slice(0, 40);
+    if (cardLike(`${name} ${desc} ${det} ${cat}`)) throw new HttpError(400, 'O catálogo não aceita números de cartão');
+    if (!card && CARD_AD.test(`${name} ${desc} ${det} ${cat}`)) throw new HttpError(400, 'Produto de entrega manual não pode anunciar cartão bancário, limite ou credencial financeira. Cartões só pelo emissor autorizado.');
     if (card && !BRANDS.includes(b.brand)) throw new HttpError(400, 'Bandeira inválida');
     if (card && !['virtual', 'prepaid'].includes(b.card_type)) throw new HttpError(400, 'Tipo de cartão inválido');
     return [b.kind, name, desc, det, int(b.price_cents, 1, 1e9, 'Preço'), b.stock === null || b.stock === undefined || b.stock === '' ? null : int(b.stock, 0, 1e9, 'Estoque'), b.active === false ? 0 : 1,
-      card ? b.brand : '', card ? str(b.category, 2, 40, 'Categoria') : '', card ? b.card_type : '', card ? str(b.issuer_product, 1, 80, 'Código no emissor') : ''];
+      card ? b.brand : '', cat, card ? b.card_type : '', card ? str(b.issuer_product, 1, 80, 'Código no emissor') : ''];
   };
   A('GET', '/api/admin/products', list('SELECT * FROM products WHERE deleted=0 ORDER BY id DESC'));
   A('POST', '/api/admin/products', async (c) => {
     const r = await db.get('INSERT INTO products(kind,name,description,details,price_cents,stock,active,brand,category,card_type,issuer_product) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id', prod(c.body));
     await audit(db, c.user.id, 'admin.product_create', { id: r.id }, c.ip); return { id: r.id };
   });
-  A('PUT', '/api/admin/products/:id', async (c) => { // Unidade e Pacote MIX digital trocam de página; cartão (emissor) nunca vira entrega manual, nem o contrário
-    const v = prod(c.body);
-    const r = await db.run(`UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=?,brand=?,category=?,card_type=?,issuer_product=? WHERE id=? AND deleted=0 AND issuer_product${v[10] ? "<>''" : "=''"}`, [...v, c.params.id]);
+  A('PUT', '/api/admin/products/:id', async (c) => { // um cartão antigo também pode virar produto de entrega manual (o texto não pode anunciar cartão)
+    const r = await db.run('UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=?,brand=?,category=?,card_type=?,issuer_product=? WHERE id=? AND deleted=0', [...prod(c.body), c.params.id]);
     if (r.changes !== 1) throw new HttpError(404, 'Produto não encontrado');
     await audit(db, c.user.id, 'admin.product_update', { id: c.params.id }, c.ip); return { ok: true };
   });
@@ -439,13 +441,18 @@ export function createApp({ db, config }) {
   A('GET', '/api/admin/logs', list('SELECT a.id,a.action,a.details,a.ip,a.created_at,u.email FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 300'));
   A('GET', '/api/admin/settings', async () => { const px = await pixCfg(); return { commission_percent: await rate(), min_payout_cents: await minPayout(), pix_key: px.key, pix_name: px.name, pix_city: px.city }; });
   A('PUT', '/api/admin/settings', async (c) => {
-    const pc = Number(c.body.commission_percent), mp = Number(c.body.min_payout_cents);
-    if (!(pc >= 0 && pc <= 50) || !Number.isInteger(mp) || mp < 0) throw new HttpError(400, 'Valores inválidos');
+    const pc = c.body.commission_percent === undefined ? undefined : Number(c.body.commission_percent), mp = c.body.min_payout_cents === undefined ? undefined : Number(c.body.min_payout_cents);
+    if ((pc !== undefined && !(pc >= 0 && pc <= 50)) || (mp !== undefined && (!Number.isInteger(mp) || mp < 0))) throw new HttpError(400, 'Valores inválidos');
     const pk = c.body.pix_key === undefined ? undefined : String(c.body.pix_key).trim(), key = pk ? pixKey(pk) : ''; // pix_key ausente = não mexe; vazio = desliga o Pix direto
     if (pk && !key) throw new HttpError(400, 'Chave Pix inválida (use aleatória, e-mail, +55 celular, CPF ou CNPJ)');
     const sql = 'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value';
-    await db.run(sql, ['commission_percent', String(pc)]); await db.run(sql, ['min_payout_cents', String(mp)]);
-    if (pk !== undefined) { await db.run(sql, ['pix_key', key]); await db.run(sql, ['pix_name', pixText(c.body.pix_name, 25, 'RAUL SANTOS STORE')]); await db.run(sql, ['pix_city', pixText(c.body.pix_city, 15, 'BRASIL')]); }
+    if (pc !== undefined) await db.run(sql, ['commission_percent', String(pc)]);
+    if (mp !== undefined) await db.run(sql, ['min_payout_cents', String(mp)]);
+    if (pk !== undefined) { // nome e cidade só mudam se vierem; sem eles valem os padrões
+      await db.run(sql, ['pix_key', key]);
+      if (c.body.pix_name !== undefined) await db.run(sql, ['pix_name', pixText(c.body.pix_name, 25, 'RAUL SANTOS STORE')]);
+      if (c.body.pix_city !== undefined) await db.run(sql, ['pix_city', pixText(c.body.pix_city, 15, 'BRASIL')]);
+    }
     await audit(db, c.user.id, 'admin.settings', c.body, c.ip); return { ok: true };
   });
 
