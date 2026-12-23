@@ -33,6 +33,13 @@ O catálogo recusa números de cartão (Luhn) e a plataforma nunca guarda PAN/CV
 
 - Limites de tentativas ficam no banco (valem entre instâncias serverless).
 
+## Pedidos com entrega manual (página Unidade)
+1. **Comprar** verifica e debita o saldo, baixa o estoque e cria o pedido `PD-000123` com status **Aguardando entrega** (aparece "COMPRA REALIZADA COM SUCESSO" e o aviso de que a entrega depende do administrador). `POST /api/orders` exige `Idempotency-Key`: repetir a mesma chave devolve o mesmo pedido sem cobrar de novo.
+2. Status: 🟡 `pending` Aguardando entrega → 🔵 `processing` Em processamento → 🟢 `completed` Entregue ou 🔴 `cancelled` Cancelado. Toda mudança grava `order_events` (quem, de, para, quando) e o log de auditoria.
+3. **Minhas compras** (`#/compras`) mostra só os pedidos da própria conta (valor, data, número, status e o conteúdo entregue) e se atualiza sozinha a cada 4 s. Ao processar, entregar ou cancelar, o cliente recebe um aviso automático (`notifications`, lido por polling a cada 8 s).
+4. **Admin → Gerenciar pedidos**: número, cliente, produto, valor, data/hora e status, com filtros (pendentes, em processamento, entregues, cancelados). "Abrir" mostra a compra, a identificação do cliente e o histórico, com o campo de entrega e os botões **CONFIRMAR ENTREGA**, *Iniciar processamento* e **CANCELAR PEDIDO**. O conteúdo é obrigatório e a API recusa texto com número de cartão (Luhn): só produto digital legítimo.
+5. Cancelar reembolsa o saldo e devolve o estoque uma única vez (índice `ux_led_refund`). A comissão de afiliado só nasce quando o pedido é entregue. O conteúdo entregue nunca vai para o log nem para a notificação. Só o administrador altera status (`PATCH /api/admin/orders/:id`).
+
 ## Recarga via Pix (Mercado Pago)
 Cliente informa o valor (R$ 5 a 5.000) → `POST /api/deposits` (com `Idempotency-Key`) cria a cobrança no provedor → a tela mostra **QR Code**, **copia e cola**, botão *Copiar código Pix*, pedido `RS-000123` e **AGUARDANDO PAGAMENTO** → o provedor avisa o webhook → **PAGAMENTO APROVADO**, saldo creditado e notificação na tela.
 - **Saldo só após confirmação legítima.** O webhook (assinatura HMAC `x-signature` + `MP_WEBHOOK_SECRET`) é só um gatilho: o servidor consulta o pagamento na API do provedor e confere status `approved` e valor idêntico ao do pedido (valor diferente => "Em análise", sem crédito). Abrir o QR, dizer que pagou ou consultar o status não credita. Como rede de segurança, abrir a página Recarga reconfere até 3 recargas pendentes.

@@ -61,6 +61,7 @@ async function fund(c, cents) {
 
 const kyc = async (email) => { const id = (await admin.call('GET', '/admin/users')).data.find((x) => x.email === email).id; await admin.call('PATCH', '/admin/users/' + id, { kyc_status: 'approved' }); };
 const card = (o = {}) => ({ kind: 'mix', name: 'Visa Platinum Virtual', price_cents: 5000, brand: 'Visa', category: 'Platinum', card_type: 'virtual', issuer_product: 'visa-plat-v', ...o });
+const K = () => ({ 'Idempotency-Key': crypto.randomUUID() });
 const buy = (c, pid, key = crypto.randomUUID()) => c.call('POST', '/mix/orders', { product_id: pid }, { 'Idempotency-Key': key });
 const stock = async (pid) => (await db.get('SELECT stock FROM products WHERE id=?', [pid])).stock;
 
@@ -80,7 +81,7 @@ test('auth: senha curta, e-mail duplicado, login errado, rotas protegidas', asyn
 });
 test('saldo começa em zero e compra sem saldo é recusada', async () => {
   const u = await mk('zero@t.com'); assert.equal(await bal(u), 0);
-  assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 1 })).status, 402);
+  assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 1 }, K())).status, 402);
 });
 test('recarga: webhook inválido não credita; válido credita uma única vez (inclusive concorrente)', async () => {
   const u = await mk('rec@t.com');
@@ -105,10 +106,10 @@ test('IDOR: usuário não lê depósito de outro', async () => {
 });
 test('compra de unidade: debita, baixa estoque, registra histórico e dashboard real', async () => {
   const u = await mk('buy@t.com'); await fund(u, 5000);
-  const o = (await u.call('POST', '/orders', { product_id: 1, qty: 2 })).data; assert.equal(o.total_cents, 2000);
+  const o = (await u.call('POST', '/orders', { product_id: 1, qty: 2 }, K())).data; assert.equal(o.total_cents, 2000);
   assert.equal(await bal(u), 3000); assert.equal((await db.get('SELECT stock FROM products WHERE id=1')).stock, 3);
   const d = (await u.call('GET', '/dashboard')).data; assert.equal(d.units_bought, 2); assert.equal(d.recent_purchases.length, 1);
-  assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 4 })).status, 409, 'estoque insuficiente');
+  assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 4 }, K())).status, 409, 'estoque insuficiente');
 });
 test('MIX/admin: cadastro de cartão valida os campos, recusa número de cartão, edita e remove', async () => {
   for (const b of [card({ brand: 'Foo' }), card({ category: '' }), card({ card_type: 'x' }), card({ issuer_product: '' }), card({ price_cents: 0 }), card({ description: 'cartão 4242 4242 4242 4242 val 12/30' })])
@@ -137,7 +138,7 @@ test('MIX/compra: exige emissor, KYC e saldo; debita, emite no emissor, vincula 
   const h = (await u.call('GET', '/orders?kind=mix')).data; assert.deepEqual([h.length, h[0].status, h[0].last4], [1, 'completed', r.data.last4]);
   const cs = (await u.call('GET', '/cards')).data.cards; assert.equal(cs.length, 1); assert.equal(Object.keys(cs[0]).some((k) => /pan|cvv|number/i.test(k)), false);
   assert.equal((await u.call('POST', '/cards', {}, { 'Idempotency-Key': 'card-key-1234' })).status, 409, 'sem emissão avulsa');
-  assert.equal((await u.call('POST', '/orders', { product_id: pid, qty: 1 })).status, 404, 'cartão não passa pela compra de unidade');
+  assert.equal((await u.call('POST', '/orders', { product_id: pid, qty: 1 }, K())).status, 404, 'cartão não passa pela compra de unidade');
   await admin.call('DELETE', '/admin/products/' + pid); assert.equal((await u.call('GET', '/orders?kind=mix')).data[0].product_name, 'Visa Platinum Virtual', 'histórico preservado');
   const off = await listen(createApp({ db, config: { ...cfg, issuer: { url: '', key: '' } } }));
   const x = await fetch(`http://127.0.0.1:${off.address().port}/api/mix/orders`, { method: 'POST', headers: { cookie: u.cookie, 'Content-Type': 'application/json', 'Idempotency-Key': 'k-off-12345' }, body: JSON.stringify({ product_id: pid2 }) });
@@ -186,8 +187,10 @@ test('sem provedor de pagamentos a recarga responde 503', async () => {
 test('afiliados: indicação, comissão, saque e pagamento', async () => {
   const a = await mk('aff@t.com'); const code = (await a.call('POST', '/affiliate', { pix_key: 'aff@pix' })).data.code;
   const r = await mk('ref@t.com', code); await kyc('ref@t.com'); await fund(r, 20000);
-  await r.call('POST', '/orders', { product_id: 1, qty: 1 }); // 1000 => 100
-  let af = (await a.call('GET', '/affiliate')).data; assert.equal(af.referrals.length, 1); assert.equal(af.available_cents, 100);
+  const ro = (await r.call('POST', '/orders', { product_id: 1, qty: 1 }, K())).data; // 1000 => 100, mas só depois que o administrador entregar
+  let af = (await a.call('GET', '/affiliate')).data; assert.equal(af.referrals.length, 1); assert.equal(af.available_cents, 0, 'sem comissão antes da entrega');
+  assert.equal((await admin.call('PATCH', '/admin/orders/' + ro.id, { status: 'completed', note: 'entregue' })).status, 200);
+  af = (await a.call('GET', '/affiliate')).data; assert.equal(af.available_cents, 100);
   assert.equal((await buy(r, 2)).data.status, 'completed'); // cartão de 5000 => comissão de 500 no momento da emissão
   af = (await a.call('GET', '/affiliate')).data; assert.equal(af.available_cents, 600);
   assert.equal((await a.call('POST', '/affiliate/payouts')).status, 409, 'abaixo do mínimo');
@@ -209,22 +212,80 @@ test('CSRF: origem diferente é rejeitada', async () => {
 test('concorrência: gasto duplo, corrida por estoque e saque duplicado', async () => {
   const pid = (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Race', price_cents: 1000, stock: 10 })).data.id;
   const u = await mk('race@t.com'); await fund(u, 1000);
-  const rs = await Promise.all([1, 2, 3, 4, 5].map(() => u.call('POST', '/orders', { product_id: pid, qty: 1 })));
+  const rs = await Promise.all([1, 2, 3, 4, 5].map(() => u.call('POST', '/orders', { product_id: pid, qty: 1 }, K())));
   assert.deepEqual(rs.map((r) => r.status).sort(), [200, 402, 402, 402, 402], 'saldo de 1 compra => 1 pedido'); assert.equal(await bal(u), 0);
 
   const last = (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Ultima', price_cents: 100, stock: 1 })).data.id;
   const buyers = []; for (let i = 0; i < 5; i++) { const b = await mk(`stk${i}@t.com`); await fund(b, 1000); buyers.push(b); }
-  const sr = await Promise.all(buyers.map((b) => b.call('POST', '/orders', { product_id: last, qty: 1 })));
+  const sr = await Promise.all(buyers.map((b) => b.call('POST', '/orders', { product_id: last, qty: 1 }, K())));
   assert.deepEqual(sr.map((r) => r.status).sort(), [200, 409, 409, 409, 409]); assert.equal((await db.get('SELECT stock FROM products WHERE id=?', [last])).stock, 0);
-  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM orders WHERE product_id=? AND status='completed'", [last])).n, 1);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM orders WHERE product_id=? AND status<>'cancelled'", [last])).n, 1);
 
   const aff = await mk('aff2@t.com'); const code = (await aff.call('POST', '/affiliate', { pix_key: 'p@x' })).data.code;
-  const ref = await mk('ref2@t.com', code); await fund(ref, 2000); await ref.call('POST', '/orders', { product_id: pid, qty: 1 }).catch(() => {});
-  await ref.call('POST', '/orders', { product_id: (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Comissao', price_cents: 2000, stock: null })).data.id, qty: 1 });
+  const ref = await mk('ref2@t.com', code); await fund(ref, 2000); await ref.call('POST', '/orders', { product_id: pid, qty: 1 }, K()).catch(() => {});
+  await ref.call('POST', '/orders', { product_id: (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Comissao', price_cents: 2000, stock: null })).data.id, qty: 1 }, K());
+  for (const o of (await ref.call('GET', '/orders?kind=unit')).data) await admin.call('PATCH', '/admin/orders/' + o.id, { status: 'completed', note: 'entregue' }); // comissão só na entrega
   await admin.call('PUT', '/admin/settings', { commission_percent: 10, min_payout_cents: 100 });
   const pr = await Promise.all([aff.call('POST', '/affiliate/payouts'), aff.call('POST', '/affiliate/payouts'), aff.call('POST', '/affiliate/payouts')]);
   assert.deepEqual(pr.map((r) => r.status).sort(), [200, 409, 409], 'cliques simultâneos => 1 saque');
   assert.equal((await db.get('SELECT COUNT(*)::int AS n FROM payouts WHERE affiliate_id=(SELECT id FROM users WHERE email=?)', ['aff2@t.com'])).n, 1);
+});
+
+test('pedidos com entrega manual: compra, duplicidade, entrega, notificação, privacidade e reembolso', async () => {
+  const pid = (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Licença Pro', price_cents: 1500, stock: 3 })).data.id;
+  const a = await mk('ped-a@t.com'), b = await mk('ped-b@t.com'); await fund(a, 10000);
+  const stock = async () => (await db.get('SELECT stock FROM products WHERE id=?', [pid])).stock;
+  const P = (id, status, note) => admin.call('PATCH', '/admin/orders/' + id, { status, note }), num = (id) => 'PD-' + String(id).padStart(6, '0');
+  // chave de idempotência obrigatória; sem saldo não cria pedido nem baixa estoque
+  assert.equal((await a.call('POST', '/orders', { product_id: pid, qty: 1 })).status, 400);
+  assert.equal((await b.call('POST', '/orders', { product_id: pid, qty: 1 }, K())).status, 402); assert.equal(await stock(), 3);
+  // compra: debita, baixa estoque e cria o pedido aguardando entrega; cliques repetidos/simultâneos com a mesma chave => 1 pedido e 1 cobrança
+  const key = K(), rs = await Promise.all([1, 2, 3, 4].map(() => a.call('POST', '/orders', { product_id: pid, qty: 1 }, key)));
+  assert.ok(rs.every((r) => r.status === 200 && r.data.id === rs[0].data.id)); const o1 = rs[0].data;
+  assert.equal(o1.status, 'pending'); assert.equal(o1.total_cents, 1500); assert.equal(await bal(a), 8500); assert.equal(await stock(), 2);
+  assert.equal((await a.call('POST', '/orders', { product_id: pid, qty: 2 }, key)).status, 409, 'mesma chave, outra compra');
+  // privacidade: outro cliente não vê o pedido; a gestão é só do administrador
+  assert.equal((await b.call('GET', '/orders?kind=unit')).data.length, 0);
+  assert.equal((await a.call('GET', '/orders?kind=unit')).data[0].admin_note, null);
+  for (const c of [a, b]) for (const [m, p, body] of [['GET', '/admin/orders'], ['GET', '/admin/orders/' + o1.id], ['PATCH', '/admin/orders/' + o1.id, { status: 'completed', note: 'x' }], ['GET', '/admin/order-stats']]) assert.equal((await c.call(m, p, body)).status, 403, m + ' ' + p);
+  // admin: filtros, contadores e detalhe com a identificação do cliente
+  assert.ok((await admin.call('GET', '/admin/order-stats')).data.pending >= 1);
+  const row = (await admin.call('GET', '/admin/orders?kind=unit&status=pending')).data.find((r) => r.id === o1.id);
+  assert.equal(row.email, 'ped-a@t.com'); assert.equal(row.name, 'User ped-a@t.com'); assert.equal(row.total_cents, 1500);
+  assert.equal((await admin.call('GET', '/admin/orders?kind=unit&status=completed')).data.some((r) => r.id === o1.id), false);
+  let det = (await admin.call('GET', '/admin/orders/' + o1.id)).data; assert.equal(det.email, 'ped-a@t.com'); assert.deepEqual(det.events.map((e) => e.to_status), ['pending']);
+  assert.equal((await admin.call('GET', '/admin/orders/99999999')).status, 404);
+  // entrega: conteúdo obrigatório e nunca número de cartão; transições inválidas são recusadas
+  assert.equal((await P(o1.id, 'completed', '')).status, 400);
+  assert.equal((await P(o1.id, 'completed', 'cartão 4111 1111 1111 1111')).status, 400);
+  assert.equal((await P(o1.id, 'foo', 'x')).status, 409);
+  assert.equal((await P(o1.id, 'processing')).status, 200);
+  assert.equal((await P(o1.id, 'completed', 'LICENÇA: ABCD-EFGH-IJKL\nbaixe em https://exemplo.com/x')).status, 200);
+  assert.equal((await P(o1.id, 'cancelled', 'tarde')).status, 409, 'entregue não cancela');
+  assert.equal((await P(o1.id, 'completed', 'outra')).status, 409, 'entrega única');
+  // o cliente vê o conteúdo e recebe os avisos (sem o conteúdo); só o dono os lê, uma vez
+  const mine = (await a.call('GET', '/orders?kind=unit')).data[0];
+  assert.equal(mine.status, 'completed'); assert.match(mine.admin_note, /ABCD-EFGH/); assert.ok(mine.delivered_at);
+  const ns = (await a.call('GET', '/notifications')).data;
+  assert.deepEqual(ns.map((n) => n.title), [`Pedido ${num(o1.id)} em processamento`, `Pedido ${num(o1.id)} entregue`]);
+  assert.ok(ns.every((n) => !n.body.includes('ABCD')));
+  assert.equal((await b.call('GET', '/notifications')).data.length, 0);
+  await b.call('POST', '/notifications/read', { upto: ns[1].id }); assert.equal((await a.call('GET', '/notifications')).data.length, 2, 'outro cliente não marca como lida');
+  await a.call('POST', '/notifications/read', { upto: ns[1].id }); assert.equal((await a.call('GET', '/notifications')).data.length, 0);
+  // histórico de status e auditoria (sem o conteúdo da entrega)
+  det = (await admin.call('GET', '/admin/orders/' + o1.id)).data; assert.deepEqual(det.events.map((e) => e.to_status), ['pending', 'processing', 'completed']);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM audit_logs WHERE action='admin.order_status' AND details LIKE '%ABCD%'")).n, 0);
+  assert.ok((await db.get("SELECT COUNT(*)::int AS n FROM audit_logs WHERE action='admin.order_status'")).n >= 2);
+  // cancelamento: reembolsa uma única vez, devolve o estoque e avisa o cliente
+  const before = await bal(a), o2 = (await a.call('POST', '/orders', { product_id: pid, qty: 2 }, K())).data;
+  assert.equal(await bal(a), before - 3000); assert.equal(await stock(), 0);
+  assert.equal((await P(o2.id, 'cancelled', 'Sem disponibilidade')).status, 200);
+  assert.equal((await P(o2.id, 'cancelled', 'de novo')).status, 409); assert.equal((await P(o2.id, 'completed', 'x')).status, 409);
+  assert.equal(await bal(a), before); assert.equal(await stock(), 2);
+  const c2 = (await a.call('GET', '/orders?kind=unit')).data.find((r) => r.id === o2.id); assert.equal(c2.status, 'cancelled'); assert.equal(c2.admin_note, 'Sem disponibilidade');
+  assert.match((await a.call('GET', '/notifications')).data[0].body, /reembolsados/);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM ledger WHERE type='refund' AND ref_type='order' AND ref_id=?", [o2.id])).n, 1);
+  await assert.rejects(db.run("INSERT INTO ledger(user_id,type,amount_cents,balance_after,ref_type,ref_id) VALUES(?,'refund',1,1,'order',?)", [det.user_id, o2.id]), 'o banco recusa um 2º reembolso');
 });
 
 test('formato Vercel: api/index.js com req.body já parseado (só com Postgres real)', { skip: !TEST_URL }, async () => {

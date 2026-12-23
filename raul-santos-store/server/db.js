@@ -3,7 +3,7 @@ import pg from 'pg';
 pg.types.setTypeParser(20, Number); // int8 -> number (ids, contagens, centavos)
 pg.types.setTypeParser(1700, Number); // numeric -> number
 
-const SCHEMA_VERSION = '4';
+const SCHEMA_VERSION = '5';
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,
  role TEXT NOT NULL DEFAULT 'user' CHECK(role IN('user','admin')),status TEXT NOT NULL DEFAULT 'active' CHECK(status IN('active','blocked')),
@@ -37,6 +37,12 @@ ALTER TABLE products ADD COLUMN IF NOT EXISTS brand TEXT NOT NULL DEFAULT '',ADD
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_orders_key ON orders(user_id,client_key);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_led_dep ON ledger(ref_id) WHERE type='deposit';
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS admin_note TEXT,ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_led_refund ON ledger(ref_id) WHERE type='refund' AND ref_type='order';
+CREATE TABLE IF NOT EXISTS order_events(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,order_id BIGINT NOT NULL REFERENCES orders(id),actor_id BIGINT,from_status TEXT,to_status TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS ix_oev_order ON order_events(order_id,id);
+CREATE TABLE IF NOT EXISTS notifications(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(id),title TEXT NOT NULL,body TEXT NOT NULL,ref_id BIGINT,created_at TIMESTAMPTZ NOT NULL DEFAULT now(),read_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS ix_not_user ON notifications(user_id,id) WHERE read_at IS NULL;
 ALTER TABLE cards ADD COLUMN IF NOT EXISTS order_id BIGINT UNIQUE REFERENCES orders(id);`;
 
 const toPg = (sql) => { let i = 0; return sql.replace(/\?/g, () => `$${++i}`); }; // mantém SQL com "?" e converte para $1..$n

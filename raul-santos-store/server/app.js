@@ -49,18 +49,33 @@ export function createApp({ db, config }) {
     if (d.status !== 'pending' || !d.provider_ref || !pay.enabled) return d;
     try { return await confirmDeposit(d.id, await pay.getPayment(d.provider_ref)); } catch { return d; }
   }
-  const setOrder = (id, status) => db.tx(async (t) => {
+  const rid = (id) => 'PD-' + String(id).padStart(6, '0');
+  const money = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const notify = (t, uid, title, body, ref) => t.run('INSERT INTO notifications(user_id,title,body,ref_id) VALUES(?,?,?,?)', [uid, title, body, ref]);
+  const pubOrder = (o) => ({ id: o.id, product_name: o.product_name, qty: o.qty, unit_price_cents: o.unit_price_cents, total_cents: o.total_cents, status: o.status, admin_note: o.admin_note, delivered_at: o.delivered_at, created_at: o.created_at, updated_at: o.updated_at });
+  // Pedido de unidade: pending (aguardando entrega) -> processing (em processamento) -> completed (entregue pelo admin) | cancelled (reembolsado). Toda mudança fica em order_events.
+  const setOrder = (id, status, actor = null, note = null) => db.tx(async (t) => {
     const cur = await t.get('SELECT * FROM orders WHERE id=? FOR UPDATE', [id]);
     if (!cur) throw new HttpError(404, 'Pedido não encontrado');
     const ok = { pending: ['processing', 'completed', 'cancelled'], processing: ['completed', 'cancelled'] }[cur.status] || [];
     if (!ok.includes(status)) throw new HttpError(409, 'Transição de status inválida');
     if (status === 'completed' && cur.kind === 'mix') throw new HttpError(409, 'Pedido de cartão só conclui pela emissão no emissor');
-    await t.run('UPDATE orders SET status=?,updated_at=now() WHERE id=?', [status, id]);
+    if (status === 'completed') { // entrega manual: o conteúdo é obrigatório e nunca pode ser número de cartão
+      if (!String(note ?? '').trim()) throw new HttpError(400, 'Informe o conteúdo da entrega antes de confirmar');
+      note = str(note, 1, 4000, 'Conteúdo da entrega');
+      if (cardLike(note)) throw new HttpError(400, 'A entrega não aceita números de cartão');
+    } else note = status === 'cancelled' && note ? str(note, 1, 500, 'Motivo') : null;
+    await t.run(`UPDATE orders SET status=?,updated_at=now(),admin_note=COALESCE(?,admin_note)${status === 'completed' ? ',delivered_at=now()' : ''} WHERE id=?`, [status, note, id]);
+    await t.run('INSERT INTO order_events(order_id,actor_id,from_status,to_status) VALUES(?,?,?,?)', [id, actor, cur.status, status]);
     if (status === 'cancelled') {
       await ledger(t, cur.user_id, cur.total_cents, 'refund', 'order', id);
       await t.run('UPDATE products SET stock=stock+? WHERE id=? AND stock IS NOT NULL', [cur.qty, cur.product_id]);
     }
     if (status === 'completed') await accrue(t, cur);
+    if (cur.kind === 'unit') { // aviso automático ao cliente (sem o conteúdo da entrega, que só aparece em Minhas compras)
+      const m = { processing: ['em processamento', 'O administrador começou a preparar a sua entrega.'], completed: ['entregue', 'A entrega já está disponível em Minhas compras.'], cancelled: ['cancelado', `${money(cur.total_cents)} reembolsados ao seu saldo.`] }[status];
+      await notify(t, cur.user_id, `Pedido ${rid(id)} ${m[0]}`, `${cur.product_name}: ${m[1]}`, id);
+    }
     return { ...cur, status };
   });
 
@@ -157,25 +172,30 @@ export function createApp({ db, config }) {
     return (await db.all('SELECT id,kind,name,description,details,price_cents,stock,brand,category,card_type FROM products WHERE active=1 AND deleted=0 AND kind=? ORDER BY id DESC', [kind]))
       .map((p) => ({ ...p, available: p.stock === null || p.stock > 0 }));
   });
-  R('POST', '/api/orders', true, async (c) => {
+  R('POST', '/api/orders', true, async (c) => { // compra de unidade: debita, baixa estoque e cria o pedido "aguardando entrega" (entrega manual pelo administrador)
     if (c.user.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
-    const pid = int(c.body.product_id, 1, 1e9, 'Produto'), qty = int(c.body.qty ?? 1, 1, 100, 'Quantidade');
+    const pid = int(c.body.product_id, 1, 1e9, 'Produto'), qty = int(c.body.qty ?? 1, 1, 100, 'Quantidade'), key = str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key');
     return db.tx(async (t) => {
+      await t.run('SELECT 1 FROM users WHERE id=? FOR UPDATE', [c.user.id]); // serializa as compras do mesmo usuário
+      const dup = await t.get('SELECT * FROM orders WHERE user_id=? AND client_key=?', [c.user.id, key]);
+      if (dup) { if (dup.product_id !== pid || dup.qty !== qty) throw new HttpError(409, 'Chave de idempotência já usada em outra compra'); return pubOrder(dup); } // repetição da mesma compra: não cobra de novo
       const p = await t.get("SELECT * FROM products WHERE id=? AND active=1 AND deleted=0 AND kind='unit'", [pid]);
       if (!p) throw new HttpError(404, 'Produto indisponível');
       if (p.stock !== null && (await t.run('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?', [qty, pid, qty])).changes !== 1) throw new HttpError(409, 'Estoque insuficiente');
       const total = p.price_cents * qty;
-      const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status) VALUES(?,?,?,?,?,?,?,'completed') RETURNING *", [c.user.id, pid, p.kind, p.name, qty, p.price_cents, total]);
+      const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status,client_key) VALUES(?,?,?,?,?,?,?,'pending',?) RETURNING *", [c.user.id, pid, p.kind, p.name, qty, p.price_cents, total, key]);
       await ledger(t, c.user.id, -total, 'purchase', 'order', o.id); // lança erro 402 e desfaz tudo se o saldo não cobrir
-      await accrue(t, o);
-      await audit(t, c.user.id, 'order.created', { id: o.id, total }, c.ip); return o;
+      await t.run('INSERT INTO order_events(order_id,actor_id,from_status,to_status) VALUES(?,?,NULL,?)', [o.id, c.user.id, 'pending']);
+      await audit(t, c.user.id, 'order.created', { id: o.id, total }, c.ip); return pubOrder(o);
     });
   });
   R('GET', '/api/orders', true, async (c) => {
-    if (c.url.searchParams.get('kind') !== 'mix') return db.all("SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind='unit' ORDER BY id DESC LIMIT 200", [c.user.id]);
+    if (c.url.searchParams.get('kind') !== 'mix') return db.all("SELECT id,product_name,qty,unit_price_cents,total_cents,status,admin_note,delivered_at,created_at,updated_at FROM orders WHERE user_id=? AND kind='unit' ORDER BY id DESC LIMIT 200", [c.user.id]);
     await reconcileCards(c.user.id);
     return db.all("SELECT o.id,o.product_name,o.total_cents,o.status,o.created_at,k.brand,k.last4,k.exp_month,k.exp_year FROM orders o LEFT JOIN cards k ON k.order_id=o.id WHERE o.user_id=? AND o.kind='mix' ORDER BY o.id DESC LIMIT 200", [c.user.id]);
   });
+  R('GET', '/api/notifications', true, (c) => db.all('SELECT id,title,body,ref_id,created_at FROM notifications WHERE user_id=? AND read_at IS NULL ORDER BY id LIMIT 20', [c.user.id]));
+  R('POST', '/api/notifications/read', true, async (c) => { await db.run('UPDATE notifications SET read_at=now() WHERE user_id=? AND read_at IS NULL AND id<=?', [c.user.id, int(c.body.upto, 1, 9e15, 'Notificação')]); return { ok: true }; });
   // Compra de cartão com saldo: exige conta ativa + KYC aprovado + emissor configurado (checado ANTES de cobrar). Idempotente por Idempotency-Key.
   R('POST', '/api/mix/orders', true, async (c) => {
     const u = c.user, pid = int(c.body.product_id, 1, 1e9, 'Produto'), key = str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key');
@@ -329,8 +349,22 @@ export function createApp({ db, config }) {
     if ((await db.run('UPDATE products SET deleted=1,active=0 WHERE id=? AND deleted=0', [c.params.id])).changes !== 1) throw new HttpError(404, 'Produto não encontrado');
     await audit(db, c.user.id, 'admin.product_delete', { id: c.params.id }, c.ip); return { ok: true };
   });
-  A('GET', '/api/admin/orders', list('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 300'));
-  A('PATCH', '/api/admin/orders/:id', async (c) => { const r = await setOrder(Number(c.params.id), String(c.body.status)); await audit(db, c.user.id, 'admin.order_status', { id: c.params.id, status: c.body.status }, c.ip); return r; });
+  A('GET', '/api/admin/orders', async (c) => { // filtros opcionais: kind (unit|mix) e status
+    const w = [], a = [];
+    for (const k of ['kind', 'status']) { const v = c.url.searchParams.get(k); if (v) { w.push(`o.${k}=?`); a.push(v); } }
+    return db.all(`SELECT o.id,o.kind,o.product_name,o.qty,o.total_cents,o.status,o.created_at,o.updated_at,o.user_id,u.name,u.email FROM orders o JOIN users u ON u.id=o.user_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY o.id DESC LIMIT 300`, a);
+  });
+  A('GET', '/api/admin/order-stats', () => db.get("SELECT COUNT(*) FILTER (WHERE status='pending')::int AS pending,COUNT(*) FILTER (WHERE status='processing')::int AS processing,COUNT(*) FILTER (WHERE status='completed')::int AS completed,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM orders WHERE kind='unit'"));
+  A('GET', '/api/admin/orders/:id', async (c) => { // detalhe do pedido: compra + identificação do cliente + histórico de status
+    const o = await db.get('SELECT o.id,o.kind,o.product_name,o.qty,o.unit_price_cents,o.total_cents,o.status,o.admin_note,o.delivered_at,o.created_at,o.updated_at,o.user_id,u.name,u.email,u.status AS user_status,u.created_at AS user_since FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=?', [Number(c.params.id)]);
+    if (!o) throw new HttpError(404, 'Pedido não encontrado');
+    o.events = await db.all('SELECT e.from_status,e.to_status,e.created_at,a.email AS actor FROM order_events e LEFT JOIN users a ON a.id=e.actor_id WHERE e.order_id=? ORDER BY e.id', [o.id]);
+    return o;
+  });
+  A('PATCH', '/api/admin/orders/:id', async (c) => { // entrega (note = conteúdo), processamento ou cancelamento com reembolso (note = motivo); o conteúdo nunca vai para o log
+    const id = Number(c.params.id), r = await setOrder(id, String(c.body.status), c.user.id, c.body.note == null ? null : String(c.body.note));
+    await audit(db, c.user.id, 'admin.order_status', { id, status: r.status }, c.ip); return { id, status: r.status };
+  });
   A('POST', '/api/admin/orders/:id/retry', async (c) => { // retoma a emissão (idempotente no emissor)
     const id = Number(c.params.id);
     if (!(await lease(id, 0))) throw new HttpError(409, 'Pedido não está em andamento');
