@@ -171,7 +171,7 @@ async function aProdutos(m) {
     <label>Disponibilidade</label><select name="active"><option value="1">Disponível</option><option value="0">Indisponível</option></select>
     <button class="btn big" id="save">CADASTRAR PRODUTO</button><button type="button" class="btn ghost big" id="canc" hidden>Cancelar edição</button></form>
     <h3>Produtos cadastrados</h3>${table([['Produto', (p) => `<b>${esc(p.name)}</b><br><small class="mut">${esc(p.description)}</small>`], ['Categoria', (p) => esc(p.category) || '—'], ['Preço', (p) => brl(p.price_cents)],
-      ['Disponibilidade', (p) => (p.active ? '<span class="tag ok">Disponível</span>' : '<span class="tag no">Indisponível</span>')],
+      ['Disponibilidade', (p) => (p.issuer_product ? '<span class="tag no">Cartão antigo: fora da loja</span><br><small class="mut">Edite o texto para virar produto digital ou exclua</small>' : p.active ? '<span class="tag ok">Disponível</span>' : '<span class="tag no">Indisponível</span>')],
       ['', (p) => `<button class="btn ghost sm" data-edit="${p.id}">Editar</button><button class="btn danger sm" data-del="${p.id}">Excluir</button>`]], ps)}`;
   const f = $('#np').elements;
   on(m, '[data-edit]', (el) => {
