@@ -107,12 +107,13 @@ Todas estão documentadas em [`.env.example`](.env.example). Resumo:
 | `DIRECT_URL` | produção | Conexão direta usada pelo Prisma CLI (migrations/seed) |
 | `AUTH_SECRET` | sim | ≥ 32 caracteres aleatórios |
 | `APP_URL` | recomendado | URL pública; na Vercel cai automaticamente para o domínio do projeto |
-| `PAYMENT_PROVIDER` | sim | `dev` (sandbox), `stripe` ou `mercadopago` |
+| `PAYMENT_PROVIDER` | sim | `dev` (sandbox), `syncpayments`, `stripe` ou `mercadopago` |
 | `PAYMENT_WEBHOOK_SECRET` | com `dev` | Segredo HMAC do gateway de desenvolvimento |
 | `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_PUBLIC_KEY`, `MERCADOPAGO_WEBHOOK_SECRET` | com `mercadopago` | Credenciais do Mercado Pago |
 | `NEXT_PUBLIC_MERCADOPAGO_PUBLIC_KEY` | com `mercadopago` | Chave pública para o formulário de cartão (Brick) |
 | `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` | com `stripe` | Chaves da Stripe (secreta, publicável e segredo do webhook) — mesmo modo (teste ou produção) |
 | `STRIPE_PIX_ENABLED` | não | `false` esconde o PIX quando a conta Stripe não tem PIX habilitado |
+| `SYNCPAY_CLIENT_ID`, `SYNCPAY_CLIENT_SECRET`, `SYNCPAY_PUBLIC_KEY`, `SYNCPAY_WEBHOOK_SECRET` | com `syncpayments` | Credenciais da SyncPay (API de parceiro, chave pública do iFrame de cartão e token do webhook) |
 | `STORAGE_PROVIDER`, `BLOB_READ_WRITE_TOKEN` | produção | `vercel-blob` + token do Vercel Blob |
 | `EMAIL_PROVIDER`, `RESEND_API_KEY`, `EMAIL_FROM` | produção | E-mails transacionais via Resend |
 | `SHIPPING_PROVIDER`, `MELHORENVIO_TOKEN` | não | Tabela própria funciona sem terceiros |
@@ -153,6 +154,7 @@ No editor: nome, categoria, marca, condição, SKU, descrição; fotos (até 12,
 
 - `PAYMENT_PROVIDER=dev`: gateway de desenvolvimento **claramente identificado**. PIX gera um código não pagável; cartões de teste aprovam/recusam; a aprovação passa pelo **mesmo fluxo de webhook assinado** usado em produção.
 - `PAYMENT_PROVIDER=stripe`: integração real via API REST (PaymentIntents, versão da API fixada). PIX com QR gerado no servidor; cartão pelo Payment Element (o servidor recebe só o `pm_...`), parcelamento brasileiro sem juros para o comprador e confirmação 3D Secure na página de pagamento. Webhook em `https://SEU-DOMINIO/api/webhooks/payments/stripe` (assinatura `Stripe-Signature`); o status é sempre consultado na API. A CSP libera a Stripe automaticamente.
+- `PAYMENT_PROVIDER=syncpayments`: integração real via API de parceiro da SyncPay. PIX com QR gerado no servidor; cartão pelo iFrame oficial (o servidor recebe só o token de uso único `card_token.`), à vista. Webhook em `https://SEU-DOMINIO/api/webhooks/payments/syncpayments` (assinatura `X-SyncPay-Signature`, token em `SYNCPAY_WEBHOOK_SECRET`). Não há ambiente de teste documentado: teste com R$ 1,00. Pagamentos antigos de Stripe e Mercado Pago seguem resolvidos pelo provedor original enquanto as credenciais existirem.
 - `PAYMENT_PROVIDER=mercadopago`: integração real via API REST (PIX e cartão tokenizado pelo Card Payment Brick — o servidor nunca recebe o número do cartão). Configure o webhook no painel do Mercado Pago para `https://SEU-DOMINIO/api/webhooks/payments/mercadopago` e defina `MERCADOPAGO_WEBHOOK_SECRET`. **Valide em sandbox antes de operar** (adapter implementado, ainda não homologado com credenciais reais). Ao ativar, inclua os domínios do Mercado Pago na CSP (`next.config.ts`).
 
 ## Testes e qualidade

@@ -108,7 +108,8 @@ APIs: `/api/search/suggest`, `/api/products/by-ids`, `/api/recommendations`, `/a
 
 ## Contratos entre módulos (nomes exatos)
 
-- `@/server/providers/payments` → `getPaymentGateway(): PaymentGateway`
+- `@/server/providers/payments` → `getPaymentGateway(): PaymentGateway` (só para cobranças novas)
+- Webhook, reembolso, conciliação e cancelamento usam o provedor gravado em cada `Payment`: `tryGatewayByName(provider)` e `paymentGatewayFor(provider)`. Assim, pagamentos antigos seguem válidos depois de trocar `PAYMENT_PROVIDER`.
 - `@/server/providers/shipping` → `getShippingProvider(): ShippingProvider`
 - `@/server/providers/email` → `getEmailProvider(): EmailProvider`
 - `@/server/providers/storage` → `getStorageProvider(): StorageProvider`

@@ -14,6 +14,13 @@ const stripeScript = stripe ? " https://js.stripe.com https://*.js.stripe.com" :
 const stripeConnect = stripe ? " https://api.stripe.com https://*.stripe.com" : "";
 const stripeFrame = stripe ? " https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com" : "";
 
+// SyncPay (cartão por iFrame e Apple Pay): o iFrame vem de app.syncpayments.com.br e
+// precisa da permissão "payment" delegada a essa origem (Permissions-Policy abaixo).
+const syncpay = process.env.PAYMENT_PROVIDER === "syncpayments";
+const syncpayOrigin = "https://app.syncpayments.com.br";
+const syncpayFrame = syncpay ? ` ${syncpayOrigin}` : "";
+const paymentPermission = syncpay ? `(self "${syncpayOrigin}")` : "(self)";
+
 /**
  * Content-Security-Policy. 'unsafe-inline' em scripts é necessário para a
  * hidratação do Next.js sem nonce (páginas estáticas/ISR). XSS é mitigado
@@ -30,7 +37,7 @@ const csp = [
   "media-src 'self' blob: https://*.public.blob.vercel-storage.com",
   // vercel.com/api/blob: envio direto do vídeo da avaliação ao Blob da loja.
   "connect-src 'self' https://viacep.com.br https://vercel.com https://*.blob.vercel-storage.com https://www.facebook.com https://connect.facebook.net https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com" + mpConnect + stripeConnect + (isDev ? " ws: wss:" : ""),
-  `frame-src 'self'${mpFrame}${stripeFrame}`,
+  `frame-src 'self'${mpFrame}${stripeFrame}${syncpayFrame}`,
   "worker-src 'self'",
   "manifest-src 'self'",
   "frame-ancestors 'none'",
@@ -45,7 +52,7 @@ const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "X-Frame-Options", value: "DENY" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(self), payment=(self)" },
+  { key: "Permissions-Policy", value: `camera=(), microphone=(), geolocation=(self), payment=${paymentPermission}` },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
   ...(isDev ? [] : [{ key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" }]),
 ];

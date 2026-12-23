@@ -2,7 +2,7 @@ import "server-only";
 import { Prisma } from "@/generated/prisma/client";
 import { db } from "@/server/db";
 import { logger } from "@/server/observability/logger";
-import { getPaymentGateway } from "@/server/providers/payments";
+import { tryGatewayByName } from "@/server/providers/payments";
 import { applyPaymentStatus } from "@/features/payments/service";
 
 export type WebhookResult = { status: number; body: { ok: boolean; message: string } };
@@ -10,14 +10,14 @@ export type WebhookResult = { status: number; body: { ok: boolean; message: stri
 /**
  * Processa um webhook de pagamento. Mesma rota de código para produção e
  * para a simulação do gateway dev:
- *  1. provedor da URL deve ser o gateway ativo;
+ *  1. provedor da URL deve ser um gateway configurado (pagamentos antigos seguem o provedor original);
  *  2. assinatura validada pelo gateway (HMAC, anti-replay) e status consultado;
  *  3. registro idempotente (provider + eventId únicos) — duplicatas retornam 200 sem reprocessar;
  *  4. aplica a transição de pagamento.
  */
 export async function processPaymentWebhook(providerFromUrl: string, request: { headers: Headers; rawBody: string; url: string }): Promise<WebhookResult> {
-  const gateway = getPaymentGateway();
-  if (providerFromUrl !== gateway.name) return { status: 404, body: { ok: false, message: "Provedor desconhecido." } };
+  const gateway = tryGatewayByName(providerFromUrl);
+  if (!gateway) return { status: 404, body: { ok: false, message: "Provedor desconhecido." } };
 
   const verification = await gateway.verifyWebhook(request);
   if (!verification.ok) {
@@ -52,6 +52,7 @@ export async function processPaymentWebhook(providerFromUrl: string, request: { 
       status: verification.status,
       eventId: verification.eventId,
       paidAmountCents: verification.paidAmountCents,
+      externalReference: verification.externalReference ?? null,
     });
     await db.webhookEvent.update({ where: { id: eventRowId }, data: { processedAt: new Date(), error: null } });
     return { status: 200, body: { ok: true, message: "Processado." } };

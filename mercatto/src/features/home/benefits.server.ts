@@ -44,14 +44,15 @@ export const getStoreBenefits = cache(async () => {
   const [settings, nationwide] = await Promise.all([getStoreSettings(), shipsNationwide()]);
   const { gateway } = tryGetPaymentGateway();
   const methods = new Set<string>(gateway?.supportsMethods ?? []);
-  const installments = effectiveInstallmentConfig(settings).interestFreeInstallments;
+  const installmentConfig = effectiveInstallmentConfig(settings);
+  const installments = installmentConfig.interestFreeInstallments;
 
   const items: StoreBenefit[] = [];
   if (methods.has("PIX")) {
     items.push({ key: "pix", title: "PIX", description: settings.pixDiscountPercent > 0 ? `${settings.pixDiscountPercent}% OFF e aprovação na hora` : "Aprovação na hora", href: "/ajuda" });
   }
   if (methods.has("CREDIT_CARD")) {
-    items.push({ key: "card", title: "Cartão de crédito", description: installments > 1 ? `Até ${installments}x sem juros` : "Parcele suas compras", href: "/ajuda" });
+    items.push({ key: "card", title: "Cartão de crédito", description: installments > 1 ? `Até ${installments}x sem juros` : installmentConfig.maxInstallments > 1 ? "Parcele suas compras" : "Pague à vista com segurança", href: "/ajuda" });
   }
   items.push({ key: "shipping", title: "Entrega", description: nationwide ? "Para todo o Brasil" : "Com rastreio do pedido", href: "/ajuda" });
   items.push({ key: "secure", title: "Compra segura", description: "Pagamento protegido", href: "/seguranca" });

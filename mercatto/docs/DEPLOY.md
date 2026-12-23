@@ -1,6 +1,6 @@
 # Deploy na Vercel — passo a passo
 
-Este guia publica o Mercatto na Vercel com PostgreSQL gerenciado, Vercel Blob para imagens e, opcionalmente, Mercado Pago e Resend. Tempo estimado: 20–30 minutos.
+Este guia publica o Mercatto na Vercel com PostgreSQL gerenciado, Vercel Blob para imagens, a SyncPay para pagamentos e, opcionalmente, Stripe, Mercado Pago e Resend. Tempo estimado: 20–30 minutos.
 
 > O repositório contém outros arquivos na raiz (site pessoal). O app fica na pasta **`mercatto/`** — por isso o **Root Directory** precisa ser configurado.
 
@@ -16,7 +16,47 @@ Para só navegar pelo site com os dados DEMO, sem instalar nada no computador:
 
 Upload de imagens exige o Vercel Blob (passo 4 abaixo); a navegação, o carrinho e o checkout simulado funcionam sem ele. Para a operação real, **remova `SEED_ON_BUILD`** e siga a seção abaixo.
 
-## Da prévia DEMO para a operação real (Stripe)
+## Da prévia DEMO para a operação real (SyncPay)
+
+A loja vende com a **SyncPay** (PIX e cartão à vista). A SyncPay não documenta ambiente de teste: **a primeira cobrança é real**. Faça um pedido de **R$ 1,00**, confirme o pagamento e reembolse em seguida.
+
+**Antes de publicar, peça estas liberações ao time técnico da SyncPay** (sem elas a API recusa as chamadas):
+
+1. **Cartão via API** e **iFrame de pagamento** liberados para a loja. São liberações separadas: sem elas, o cartão é recusado (403).
+2. **IP de saída autorizado.** A API só aceita IPs cadastrados em *Developer → API → IPs Autorizados*. A própria SyncPay alerta que a Vercel pode trocar o IP de saída a cada requisição: peça um IP fixo para a loja **antes de publicar**.
+
+**Ordem recomendada:** (1) liberações e chave de API; (2) variáveis na Vercel e primeiro deploy; (3) domínio e webhook no painel, já com o domínio público; (4) token do webhook na Vercel e novo deploy; (5) testes com R$ 1,00.
+
+**No painel da SyncPay** (*Developer*):
+
+1. *Developer → API → aba Chaves API → Cadastrar API*, com as permissões **Consulta**, **Venda** e **Rastreio** (Saque não é necessária). Antes, aceite os termos de uso da conta: sem isso a API recusa as cobranças (403). Confirme com o código de 6 dígitos enviado por e-mail. Guarde o `client_id` e o `client_secret`: o segredo aparece **uma única vez**.
+2. *Developer → API → Chave pública*: copie a chave `pk_live_…`. Na seção de domínios, cadastre a origem exata da loja, `https://SEU-DOMINIO` (sem caminho; até 10 domínios). Faça isso depois do primeiro deploy, quando o domínio já existir.
+3. *Developer → API → Webhooks → criar*: URL `https://SEU-DOMINIO/api/webhooks/payments/syncpayments`, evento `transaction`. Crie **depois do primeiro deploy**, porque a URL precisa ser pública. O **token** aparece **uma única vez**: copie-o para `SYNCPAY_WEBHOOK_SECRET` e refaça o deploy. Ao criar, a SyncPay envia um teste assinado; a loja responde 2xx e não cria pedido. O webhook fica criado mesmo se o teste falhar: confira o resultado do teste antes de cobrar.
+
+**Na Vercel** (*Settings → Environment Variables*, Production):
+
+- `PAYMENT_PROVIDER=syncpayments`
+- `SYNCPAY_CLIENT_ID`, `SYNCPAY_CLIENT_SECRET` e `SYNCPAY_PUBLIC_KEY` (`pk_live_…`). `SYNCPAY_WEBHOOK_SECRET` entra depois, no item 3 do painel.
+- `APP_URL=https://SEU-DOMINIO` (o cartão exige HTTPS)
+- **Se o banco veio da prévia DEMO**: `PURGE_DEMO_DATA=true`, `ADMIN_EMAIL` (e-mail real, ainda não cadastrado no site) e `ADMIN_PASSWORD` (10+ caracteres com letras e números). O build cria o administrador, transfere a loja oficial para ele e remove pedidos, produtos, lojas, usuários, cupons e campanhas DEMO (categorias, marcas e regras de frete ficam). Depois que rodar uma vez, remova `PURGE_DEMO_DATA`.
+- **Apague** `SEED_ON_BUILD`.
+
+Depois, *Deployments → Redeploy*.
+
+**Testes antes de vender:**
+
+1. PIX de R$ 1,00: pague pelo app do banco e confirme que o pedido ficou pago. A página atualiza sozinha quando o webhook chega.
+2. Cartão de R$ 1,00: confirme a aprovação. Cada token do iFrame vale para uma única cobrança.
+3. Reembolso dos dois pagamentos pelo painel administrativo. O resultado final aparece no painel da SyncPay: nesta versão ele **não** é atualizado automaticamente na loja.
+
+**Limites desta versão:**
+
+- **Parcelamento**: só à vista. A SyncPay soma a taxa de parcelamento por cima do valor base, e as parcelas disponíveis dependem da conta. Por isso esta versão não parcela.
+- **Reembolso**: a SyncPay devolve a cobrança inteira, em até 90 dias após o pagamento. Compras com pedidos de mais de uma loja não podem ser reembolsadas por pedido nesta versão.
+- **Cartão com resposta perdida**: se a SyncPay não responder à cobrança (erro 500 ou resposta sem identificador), o pagamento fica em confirmação até o webhook chegar. A loja bloqueia nova tentativa até lá, para não cobrar duas vezes.
+- **Sem webhook**: a página do pedido não consulta a SyncPay, porque o limite é de 5 consultas por transação em 30 dias. Quando a reserva expira, a loja consulta a SyncPay uma vez antes de cancelar. Se o webhook falhar de forma permanente, o pagamento só aparece no painel da SyncPay: confira lá.
+
+## Alternativa: Stripe (teste e produção)
 
 1. **Stripe — modo de teste.** Entre no [painel da Stripe](https://dashboard.stripe.com) (conta do Brasil) e ligue o **modo de teste**.
    - Chaves: [Desenvolvedores → Chaves de API](https://dashboard.stripe.com/test/apikeys) → copie a **chave publicável** (`pk_test_…`) e a **chave secreta** (`sk_test_…`).
@@ -39,7 +79,7 @@ O Mercado Pago continua disponível como alternativa (`PAYMENT_PROVIDER=mercadop
 - Node.js ≥ 20.19 na sua máquina (para rodar o seed uma vez).
 - Decidir o modo inicial:
   - **Demonstração** — `PAYMENT_PROVIDER=dev` + `SEED_MODE=demo`: vitrine completa, pagamentos simulados e identificados como tal, dados marcados DEMO.
-  - **Operação real** — `PAYMENT_PROVIDER=mercadopago` + `SEED_MODE=minimal`: catálogo vazio, você cadastra produtos reais.
+  - **Operação real** — `PAYMENT_PROVIDER=syncpayments` + `SEED_MODE=minimal`: catálogo vazio, você cadastra produtos reais.
 
 ## 2. Criar o projeto
 
@@ -72,14 +112,14 @@ Alternativas: Supabase (`DATABASE_URL` = *transaction pooler*, porta 6543; `DIRE
 | `AUTH_SECRET` | `openssl rand -base64 48` |
 | `CRON_SECRET` | `openssl rand -base64 32` |
 | `APP_URL` | `https://seu-dominio.com.br` (opcional até ter domínio — a Vercel fornece o domínio do projeto automaticamente) |
-| `PAYMENT_PROVIDER` | `dev` (demonstração), `stripe` ou `mercadopago` |
+| `PAYMENT_PROVIDER` | `dev` (demonstração), `syncpayments`, `stripe` ou `mercadopago` |
 | `PAYMENT_WEBHOOK_SECRET` | `openssl rand -base64 32` (necessário com `dev`) |
 | `STORAGE_PROVIDER` | `vercel-blob` |
 | `EMAIL_PROVIDER` | `console` (sem envio) ou `resend` |
 | `SHIPPING_PROVIDER` | `table` |
 | `LOG_LEVEL` | `info` |
 
-Com Stripe: `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` (e `STRIPE_PIX_ENABLED=false` se a conta não tiver Pix). Com Mercado Pago (alternativa): `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_PUBLIC_KEY`, `NEXT_PUBLIC_MERCADOPAGO_PUBLIC_KEY` (mesmo valor da pública), `MERCADOPAGO_WEBHOOK_SECRET`. Com Resend: `RESEND_API_KEY`, `EMAIL_FROM` (domínio verificado no Resend).
+Com SyncPay: `SYNCPAY_CLIENT_ID`, `SYNCPAY_CLIENT_SECRET`, `SYNCPAY_PUBLIC_KEY`, `SYNCPAY_WEBHOOK_SECRET`. Com Stripe: `STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET` (e `STRIPE_PIX_ENABLED=false` se a conta não tiver Pix). Com Mercado Pago (alternativa): `MERCADOPAGO_ACCESS_TOKEN`, `MERCADOPAGO_PUBLIC_KEY`, `NEXT_PUBLIC_MERCADOPAGO_PUBLIC_KEY` (mesmo valor da pública), `MERCADOPAGO_WEBHOOK_SECRET`. Com Resend: `RESEND_API_KEY`, `EMAIL_FROM` (domínio verificado no Resend).
 
 ## 6. Deploy
 
@@ -117,7 +157,7 @@ O seed é idempotente (pode ser executado novamente sem duplicar dados).
 
 ## 9. Checklist de produção
 
-- [ ] `PAYMENT_PROVIDER=stripe` validado no modo de teste (PIX, cartão aprovado/recusado/3D Secure, parcelado, webhook, reembolso).
+- [ ] `PAYMENT_PROVIDER=syncpayments` validado com PIX e cartão de R$ 1,00, webhook entregue com o token configurado e reembolso (seção da SyncPay).
 - [ ] `EMAIL_PROVIDER=resend` com domínio verificado (confirmação de e-mail, recuperação de senha, pedidos).
 - [ ] Textos legais revisados por profissional (`/termos`, `/privacidade`, `/trocas-e-devolucoes`, `/cookies`) com razão social, CNPJ e endereço reais.
 - [ ] Contas demo removidas ou senhas trocadas (se o banco começou com `SEED_MODE=demo`).

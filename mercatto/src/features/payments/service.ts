@@ -4,7 +4,7 @@ import { db, type Tx } from "@/server/db";
 import { AppError, notFound } from "@/server/errors";
 import { logger } from "@/server/observability/logger";
 import { audit } from "@/server/observability/audit";
-import { getPaymentGateway } from "@/server/providers/payments";
+import { paymentGatewayFor, tryGatewayByName } from "@/server/providers/payments";
 import { DEV_PAYMENT_PROVIDER } from "@/server/providers/payments/dev";
 import { rateLimit } from "@/server/security/rate-limit";
 import type { GatewayPaymentStatus } from "@/server/providers/payments/types";
@@ -112,13 +112,22 @@ export type ApplyPaymentInput = {
   status: GatewayPaymentStatus;
   eventId?: string;
   paidAmountCents?: number;
+  /** Id interno do pagamento enviado ao provedor (na descrição da cobrança): localiza respostas perdidas. */
+  externalReference?: string | null;
 };
 
 export async function applyPaymentStatus(input: ApplyPaymentInput) {
-  const payment = await db.payment.findUnique({
+  const byProviderId = await db.payment.findUnique({
     where: { providerPaymentId: input.providerPaymentId },
     select: { id: true, provider: true },
   });
+  // Resposta da criação perdida (providerPaymentId ainda nulo): a descrição enviada ao provedor traz o id interno.
+  const byReference =
+    !byProviderId && input.externalReference
+      ? await db.payment.findFirst({ where: { id: input.externalReference, provider: input.provider, providerPaymentId: null }, select: { id: true, provider: true } })
+      : null;
+  const payment = byProviderId ?? byReference;
+  const linkedByReference = !byProviderId && byReference !== null;
   if (!payment || payment.provider !== input.provider) {
     logger.warn("payments.unknown_payment", { provider: input.provider, providerPaymentId: input.providerPaymentId });
     return { outcome: "ignored" as const };
@@ -128,6 +137,7 @@ export async function applyPaymentStatus(input: ApplyPaymentInput) {
 
   await db.$transaction(async (tx) => {
     await lockPayment(tx, payment.id);
+    if (linkedByReference) await tx.payment.update({ where: { id: payment.id }, data: { providerPaymentId: input.providerPaymentId } });
     const current = await tx.payment.findUniqueOrThrow({
       where: { id: payment.id },
       select: { id: true, status: true, amountCents: true, checkoutId: true, checkout: { select: { id: true, status: true, expiresAt: true } } },
@@ -255,11 +265,11 @@ async function afterFailed(checkoutId: string, status: GatewayPaymentStatus) {
 
 /** Estorna automaticamente um pagamento que não pode ser honrado (duplicado ou tardio sem estoque). */
 async function refundLatePayment(paymentId: string) {
-  const payment = await db.payment.findUniqueOrThrow({ where: { id: paymentId }, select: { id: true, providerPaymentId: true, amountCents: true, refundedCents: true, checkoutId: true } });
+  const payment = await db.payment.findUniqueOrThrow({ where: { id: paymentId }, select: { id: true, provider: true, providerPaymentId: true, amountCents: true, refundedCents: true, checkoutId: true } });
   const amount = payment.amountCents - payment.refundedCents;
   if (!payment.providerPaymentId || amount <= 0) return;
   try {
-    const result = await getPaymentGateway().refund(payment.providerPaymentId, amount, `refund:late:${payment.id}`);
+    const result = await paymentGatewayFor(payment.provider).refund(payment.providerPaymentId, amount, `refund:late:${payment.id}`, { reason: "Estorno automático: pagamento recebido sem reserva válida" });
     await db.$transaction([
       db.refund.create({ data: { paymentId: payment.id, amountCents: amount, status: result.status, reason: "Estorno automático: pagamento recebido sem reserva válida", providerRefundId: result.providerRefundId } }),
       db.payment.update({ where: { id: payment.id }, data: { refundedCents: { increment: amount }, status: "REFUNDED" } }),
@@ -296,8 +306,13 @@ export async function refundOrder(orderId: string, actorId: string | null, opts:
   const maxForOrder = order.totalCents - alreadyRefunded;
   const amount = Math.min(opts.amountCents ?? maxForOrder, maxForOrder, payment.amountCents - payment.refundedCents);
   if (amount <= 0) throw new AppError("UNPROCESSABLE", "Este pedido já foi totalmente reembolsado.");
+  const gateway = paymentGatewayFor(payment.provider);
+  // Provedor que só reembolsa a cobrança inteira (SyncPay): o valor precisa ser todo o saldo da cobrança.
+  if (gateway.supportsPartialRefund === false && amount !== payment.amountCents - payment.refundedCents) {
+    throw new AppError("UNPROCESSABLE", "Este meio de pagamento só permite reembolsar a compra inteira.");
+  }
 
-  const result = await getPaymentGateway().refund(payment.providerPaymentId, amount, `refund:${order.id}:${alreadyRefunded + amount}`);
+  const result = await gateway.refund(payment.providerPaymentId, amount, `refund:${order.id}:${alreadyRefunded + amount}`, { reason: opts.reason });
   const productIds = new Set<string>();
   await db.$transaction(async (tx) => {
     await lockPayment(tx, payment.id);
@@ -329,8 +344,11 @@ export async function refundOrder(orderId: string, actorId: string | null, opts:
  * Nunca lança: falhas apenas são registradas (o webhook continua valendo).
  */
 export async function reconcilePayment(payment: { provider: string; providerPaymentId: string | null }, opts: { force?: boolean } = {}) {
-  const gateway = getPaymentGateway();
-  if (!payment.providerPaymentId || payment.provider !== gateway.name || gateway.name === DEV_PAYMENT_PROVIDER) return null;
+  if (!payment.providerPaymentId) return null;
+  const gateway = tryGatewayByName(payment.provider);
+  if (!gateway || gateway.name === DEV_PAYMENT_PROVIDER) return null;
+  // Consulta com limite de uso no provedor (SyncPay): só na conciliação forçada da expiração.
+  if (gateway.statusQueryLimited && !opts.force) return null;
   try {
     if (!opts.force && !(await rateLimit(`reconcile:${payment.providerPaymentId}`, 1, 15)).allowed) return null;
     const status = await gateway.getPaymentStatus(payment.providerPaymentId);

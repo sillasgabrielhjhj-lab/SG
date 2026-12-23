@@ -4,7 +4,7 @@ import { db } from "@/server/db";
 import { env } from "@/server/env";
 import { AppError, conflict, notFound } from "@/server/errors";
 import { logger } from "@/server/observability/logger";
-import { getPaymentGateway, installmentInterestPolicy, tryGetPaymentGateway } from "@/server/providers/payments";
+import { getPaymentGateway, installmentInterestPolicy, tryGatewayByName, tryGetPaymentGateway } from "@/server/providers/payments";
 import { isProviderError } from "@/server/providers/errors";
 import { allocateProportionally, installmentOptions, formatBRL } from "@/lib/money";
 import { computeTotals } from "@/features/pricing/engine";
@@ -161,7 +161,7 @@ function addressSnapshot(a: { recipientName: string; phone: string | null; cep: 
   return { recipientName: a.recipientName, phone: a.phone, cep: a.cep, street: a.street, number: a.number, complement: a.complement, district: a.district, city: a.city, state: a.state, reference: a.reference };
 }
 
-export async function createCheckout(userId: string, input: CheckoutInput) {
+export async function createCheckout(userId: string, input: CheckoutInput, device?: CheckoutDevice) {
   // 1) Idempotência: o mesmo envio (duplo clique, rede instável) retorna a mesma compra.
   const existing = await db.checkout.findUnique({ where: { idempotencyKey: input.idempotencyKey }, select: { id: true, userId: true } });
   if (existing) {
@@ -324,15 +324,19 @@ export async function createCheckout(userId: string, input: CheckoutInput) {
 
   await removePurchasedItems(userId, quote.lines.map((l) => l.variantId));
   await recomputeProductAggregates(quote.lines.map((l) => l.productId));
-  await startPayment(checkoutId, { cardToken: input.cardToken, cardPaymentMethodId: input.cardPaymentMethodId, cardIssuerId: input.cardIssuerId });
+  await startPayment(checkoutId, { cardToken: input.cardToken, cardPaymentMethodId: input.cardPaymentMethodId, cardIssuerId: input.cardIssuerId }, undefined, device);
   return { checkoutId, reused: false };
 }
+
+/** Dados do navegador do comprador, preenchidos pelo servidor a partir da requisição. */
+export type CheckoutDevice = { ip: string | null; userAgent: string | null };
 
 /** Cria uma tentativa de pagamento no gateway para o checkout (idempotente por tentativa). */
 export async function startPayment(
   checkoutId: string,
   card: { cardToken?: string; cardPaymentMethodId?: string; cardIssuerId?: string },
   methodOverride?: { method: "PIX" | "CREDIT_CARD"; installments: number },
+  device?: CheckoutDevice,
 ) {
   const checkout = await db.checkout.findUniqueOrThrow({
     where: { id: checkoutId },
@@ -382,6 +386,8 @@ export async function startPayment(
       cardToken: card.cardToken ?? null,
       paymentMethodId: card.cardPaymentMethodId ?? null,
       issuerId: card.cardIssuerId ?? null,
+      // Cartão (SyncPay): IP, agente e a página da compra são exigidos pelo processador.
+      device: device?.ip ? { ip: device.ip, userAgent: device.userAgent, pageUrl: `${env.APP_URL}/checkout/pagamento/${checkoutId}` } : null,
       expiresAt: checkout.expiresAt,
       notificationUrl: `${env.APP_URL}/api/webhooks/payments/${getPaymentGateway().name}`,
     });
@@ -401,7 +407,8 @@ export async function startPayment(
     if (method !== checkout.paymentMethod || installments !== checkout.installments) {
       await db.checkout.update({ where: { id: checkoutId }, data: { paymentMethod: method, installments } });
     }
-    if (result.status !== "PENDING") {
+    // Sem referência do provedor (resultado desconhecido), não há o que aplicar: fica pendente até o webhook.
+    if (result.status !== "PENDING" && result.providerPaymentId) {
       await applyPaymentStatus({ provider: getPaymentGateway().name, providerPaymentId: result.providerPaymentId, status: result.status, eventId: `sync:${payment.id}` });
     }
     return { paymentId: payment.id, status: result.status };
@@ -414,22 +421,26 @@ export async function startPayment(
 }
 
 /** Nova tentativa de pagamento (ex.: cartão recusado → PIX) enquanto a reserva vale. */
-export async function retryPayment(userId: string, checkoutId: string, input: { method: "PIX" | "CREDIT_CARD"; installments: number; cardToken?: string; cardPaymentMethodId?: string; cardIssuerId?: string }) {
-  const checkout = await db.checkout.findFirst({ where: { id: checkoutId, userId }, select: { id: true, payments: { where: { status: { in: ["PENDING", "AUTHORIZED"] } }, select: { id: true, method: true } } } });
+export async function retryPayment(userId: string, checkoutId: string, input: { method: "PIX" | "CREDIT_CARD"; installments: number; cardToken?: string; cardPaymentMethodId?: string; cardIssuerId?: string }, device?: CheckoutDevice) {
+  const checkout = await db.checkout.findFirst({ where: { id: checkoutId, userId }, select: { id: true, payments: { where: { status: { in: ["PENDING", "AUTHORIZED"] } }, select: { id: true, method: true, providerPaymentId: true } } } });
   if (!checkout) throw notFound("Compra não encontrada.");
   if (input.method === "CREDIT_CARD" && !input.cardToken) throw new AppError("VALIDATION", "Dados do cartão incompletos.");
+  // Cobrança com resultado desconhecido (sem referência do provedor): aguarda o webhook antes de tentar de novo.
+  if (checkout.payments.some((p) => p.providerPaymentId === null)) {
+    throw conflict("Estamos confirmando o pagamento anterior com a operadora. Aguarde alguns instantes antes de tentar de novo.");
+  }
   const pendingSame = checkout.payments.find((p) => p.method === input.method && input.method === "PIX");
   if (pendingSame) return { paymentId: pendingSame.id, status: "PENDING" as const };
-  return startPayment(checkoutId, input, { method: input.method, installments: input.method === "PIX" ? 1 : input.installments });
+  return startPayment(checkoutId, input, { method: input.method, installments: input.method === "PIX" ? 1 : input.installments }, device);
 }
 
 /** Cancelamento pelo cliente de uma compra ainda não paga. */
 export async function cancelPendingCheckout(userId: string, checkoutId: string) {
-  const checkout = await db.checkout.findFirst({ where: { id: checkoutId, userId }, select: { id: true, status: true, payments: { where: { status: { in: ["PENDING", "AUTHORIZED"] } }, select: { providerPaymentId: true } } } });
+  const checkout = await db.checkout.findFirst({ where: { id: checkoutId, userId }, select: { id: true, status: true, payments: { where: { status: { in: ["PENDING", "AUTHORIZED"] } }, select: { provider: true, providerPaymentId: true } } } });
   if (!checkout) throw notFound("Compra não encontrada.");
   if (checkout.status !== "PENDING_PAYMENT") throw new AppError("UNPROCESSABLE", "Esta compra não pode mais ser cancelada por aqui.");
   for (const p of checkout.payments) {
-    if (p.providerPaymentId) await getPaymentGateway().cancelPayment(p.providerPaymentId).catch((error) => logger.warn("checkout.cancel_gateway_failed", { error }));
+    if (p.providerPaymentId) await tryGatewayByName(p.provider)?.cancelPayment(p.providerPaymentId).catch((error) => logger.warn("checkout.cancel_gateway_failed", { error }));
   }
   await releaseCheckout(checkoutId, { reason: "Cancelado pelo cliente", finalStatus: "CANCELLED", actorId: userId });
 }
@@ -450,7 +461,7 @@ export async function expireStaleCheckouts(limit = 100) {
     for (const p of c.payments) if ((await reconcilePayment(p, { force: true })) === "PAID") paid = true;
     if (paid) continue;
     for (const p of c.payments) {
-      if (p.providerPaymentId) await getPaymentGateway().cancelPayment(p.providerPaymentId).catch(() => undefined);
+      if (p.providerPaymentId) await tryGatewayByName(p.provider)?.cancelPayment(p.providerPaymentId).catch(() => undefined);
     }
     const result = await releaseCheckout(c.id, { reason: "Pagamento não realizado no prazo", finalStatus: "EXPIRED" });
     if (result.released) expired++;
