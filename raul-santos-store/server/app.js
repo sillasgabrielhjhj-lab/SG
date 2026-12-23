@@ -177,7 +177,8 @@ export function createApp({ db, config }) {
   R('GET', '/api/products', true, async (c) => {
     const kind = c.url.searchParams.get('kind');
     if (!['unit', 'mix'].includes(kind)) throw new HttpError(400, 'kind inválido');
-    return (await db.all('SELECT id,kind,name,description,details,price_cents,stock,brand,category,card_type FROM products WHERE active=1 AND deleted=0 AND kind=? ORDER BY id DESC', [kind]))
+    return (await db.all("SELECT id,kind,name,description,details,price_cents,stock,brand,category,card_type,(issuer_product='') AS manual FROM products WHERE active=1 AND deleted=0 AND kind=? ORDER BY id DESC", [kind]))
+      .filter((p) => kind !== 'mix' || p.manual || issuer.enabled) // cartão só aparece quando o emissor autorizado está ligado; pacote digital sempre
       .map((p) => ({ ...p, available: p.stock === null || p.stock > 0 }));
   });
   R('POST', '/api/orders', true, async (c) => { // compra de unidade: debita, baixa estoque e cria o pedido "aguardando entrega" (entrega manual pelo administrador)
@@ -187,18 +188,18 @@ export function createApp({ db, config }) {
       await t.run('SELECT 1 FROM users WHERE id=? FOR UPDATE', [c.user.id]); // serializa as compras do mesmo usuário
       const dup = await t.get('SELECT * FROM orders WHERE user_id=? AND client_key=?', [c.user.id, key]);
       if (dup) { if (dup.product_id !== pid || dup.qty !== qty) throw new HttpError(409, 'Chave de idempotência já usada em outra compra'); return pubOrder(dup); } // repetição da mesma compra: não cobra de novo
-      const p = await t.get("SELECT * FROM products WHERE id=? AND active=1 AND deleted=0 AND kind='unit'", [pid]);
+      const p = await t.get("SELECT * FROM products WHERE id=? AND active=1 AND deleted=0 AND (kind='unit' OR (kind='mix' AND issuer_product=''))", [pid]);
       if (!p) throw new HttpError(404, 'Produto indisponível');
       if (p.stock !== null && (await t.run('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?', [qty, pid, qty])).changes !== 1) throw new HttpError(409, 'Estoque insuficiente');
       const total = p.price_cents * qty;
-      const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status,client_key) VALUES(?,?,?,?,?,?,?,'pending',?) RETURNING *", [c.user.id, pid, p.kind, p.name, qty, p.price_cents, total, key]);
+      const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status,client_key) VALUES(?,?,?,?,?,?,?,'pending',?) RETURNING *", [c.user.id, pid, 'unit', p.name, qty, p.price_cents, total, key]);
       await ledger(t, c.user.id, -total, 'purchase', 'order', o.id); // lança erro 402 e desfaz tudo se o saldo não cobrir
       await t.run('INSERT INTO order_events(order_id,actor_id,from_status,to_status) VALUES(?,?,NULL,?)', [o.id, c.user.id, 'pending']);
       await audit(t, c.user.id, 'order.created', { id: o.id, total }, c.ip); return pubOrder(o);
     });
   });
   R('GET', '/api/orders', true, async (c) => {
-    if (c.url.searchParams.get('kind') !== 'mix') return db.all("SELECT id,product_name,qty,unit_price_cents,total_cents,status,admin_note,delivered_at,created_at,updated_at FROM orders WHERE user_id=? AND kind='unit' ORDER BY id DESC LIMIT 200", [c.user.id]);
+    if (c.url.searchParams.get('kind') !== 'mix') return db.all("SELECT o.id,o.product_name,o.qty,o.unit_price_cents,o.total_cents,o.status,o.admin_note,o.delivered_at,o.created_at,o.updated_at,(p.kind='mix') AS pack FROM orders o JOIN products p ON p.id=o.product_id WHERE o.user_id=? AND o.kind='unit' ORDER BY o.id DESC LIMIT 200", [c.user.id]); // pack = comprado na página Pacotes MIX
     await reconcileCards(c.user.id);
     return db.all("SELECT o.id,o.product_name,o.total_cents,o.status,o.created_at,k.brand,k.last4,k.exp_month,k.exp_year FROM orders o LEFT JOIN cards k ON k.order_id=o.id WHERE o.user_id=? AND o.kind='mix' ORDER BY o.id DESC LIMIT 200", [c.user.id]);
   });
@@ -212,7 +213,7 @@ export function createApp({ db, config }) {
     await limit(db, 'card' + u.id, 10, 36e5);
     const { o, fresh } = await db.tx(async (t) => {
       await t.run('SELECT 1 FROM users WHERE id=? FOR UPDATE', [u.id]); // serializa as compras do mesmo usuário
-      const p = await t.get("SELECT * FROM products WHERE id=? AND kind='mix' AND active=1 AND deleted=0", [pid]);
+      const p = await t.get("SELECT * FROM products WHERE id=? AND kind='mix' AND issuer_product<>'' AND active=1 AND deleted=0", [pid]);
       if (!p) throw new HttpError(404, 'Cartão indisponível');
       const o = await t.get("INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status,client_key) VALUES(?,?,'mix',?,1,?,?,'processing',?) ON CONFLICT(user_id,client_key) DO NOTHING RETURNING *", [u.id, pid, p.name, p.price_cents, p.price_cents, key]);
       if (!o) return { o: await t.get('SELECT * FROM orders WHERE user_id=? AND client_key=?', [u.id, key]) }; // repetição da mesma compra: não cobra de novo
@@ -348,14 +349,18 @@ export function createApp({ db, config }) {
     await audit(db, c.user.id, 'admin.user_update', { id, ...b }, c.ip); return { ok: true };
   });
   const BRANDS = ['Visa', 'Mastercard', 'Elo', 'American Express', 'Hipercard'];
+  // Pacote digital (entrega manual) é só para produto digital: anúncio de cartão bancário, limite ou credencial financeira é recusado. Cartão só pelo emissor autorizado.
+  const CARD_AD = /mastercard|master card|amex|american express|hipercard|diners|\b(?:visa|elo)\s+(?:classic|gold|platinum|black|infinite|signature|nacional|internacional|virtual|pr[eé]-?pago)|cart[aã]o[^.]{0,40}limite|limite[^.]{0,40}cart[aã]o|\b(?:cvv2?|cvc|bin)\b/i;
   const prod = (b) => {
     if (!['unit', 'mix'].includes(b.kind)) throw new HttpError(400, 'kind inválido');
-    const mix = b.kind === 'mix', name = str(b.name, 2, 120, 'Nome'), desc = String(b.description ?? '').slice(0, 500), det = String(b.details ?? '').slice(0, 4000);
+    const pack = b.kind === 'mix' && b.manual === true, card = b.kind === 'mix' && !pack; // pack = pacote digital (sem código de emissor): compra com saldo e entrega manual
+    const name = str(b.name, 2, 120, 'Nome'), desc = String(b.description ?? '').slice(0, 500), det = String(b.details ?? '').slice(0, 4000);
     if (cardLike(`${name} ${desc} ${det}`)) throw new HttpError(400, 'O catálogo não aceita números de cartão');
-    if (mix && !BRANDS.includes(b.brand)) throw new HttpError(400, 'Bandeira inválida');
-    if (mix && !['virtual', 'prepaid'].includes(b.card_type)) throw new HttpError(400, 'Tipo de cartão inválido');
+    if (pack && CARD_AD.test(`${name} ${desc} ${det}`)) throw new HttpError(400, 'Pacote digital não pode anunciar cartão bancário, limite ou credencial financeira. Cartões só pelo emissor autorizado.');
+    if (card && !BRANDS.includes(b.brand)) throw new HttpError(400, 'Bandeira inválida');
+    if (card && !['virtual', 'prepaid'].includes(b.card_type)) throw new HttpError(400, 'Tipo de cartão inválido');
     return [b.kind, name, desc, det, int(b.price_cents, 1, 1e9, 'Preço'), b.stock === null || b.stock === undefined || b.stock === '' ? null : int(b.stock, 0, 1e9, 'Estoque'), b.active === false ? 0 : 1,
-      mix ? b.brand : '', mix ? str(b.category, 2, 40, 'Categoria') : '', mix ? b.card_type : '', mix ? str(b.issuer_product, 1, 80, 'Código no emissor') : ''];
+      card ? b.brand : '', card ? str(b.category, 2, 40, 'Categoria') : '', card ? b.card_type : '', card ? str(b.issuer_product, 1, 80, 'Código no emissor') : ''];
   };
   A('GET', '/api/admin/products', list('SELECT * FROM products WHERE deleted=0 ORDER BY id DESC'));
   A('POST', '/api/admin/products', async (c) => {

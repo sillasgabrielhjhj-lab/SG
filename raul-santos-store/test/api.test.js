@@ -402,3 +402,38 @@ test('Pix direto (sem provedor): código com a chave do dono, aviso "já paguei"
   assert.equal((await u.call('POST', '/deposits', { amount_cents: 5000 }, K())).status, 503); assert.equal((await u.call('GET', '/me')).data.pix_mode, null);
   off.close();
 });
+
+test('Pacote MIX digital: aparece sem emissor, compra com saldo, entrega manual pelo admin; cartão não é vendido na mão', async () => {
+  const off = await listen(createApp({ db, config: { ...cfg, issuer: { url: '', key: '' } } })), B = `http://127.0.0.1:${off.address().port}/api`;
+  const stock = async (id) => (await db.get('SELECT stock FROM products WHERE id=?', [id])).stock;
+  try {
+  const as = (c) => Object.assign(new Client(), { cookie: c.cookie, base: B });
+  const pk = { kind: 'mix', manual: true, name: 'Pacote Estudos Premium', description: 'Videoaulas + material em PDF', price_cents: 3000, stock: 2 };
+  for (const bad of [{ name: 'Black Mastercard' }, { description: 'Cartão com limite alto' }, { details: 'Visa Platinum virtual' }, { details: 'CVV incluso' }, { description: 'cartão 4111 1111 1111 1111' }, { name: 'Pacote', brand: '' , description: 'cc gold bin 411111'}])
+    assert.equal((await admin.call('POST', '/admin/products', { ...pk, ...bad })).status, 400, JSON.stringify(bad));
+  const pid = (await admin.call('POST', '/admin/products', pk)).data.id, cid = (await admin.call('POST', '/admin/products', card({ name: 'Cartão do emissor', stock: 1 }))).data.id;
+  const u = await mk('pack@t.com'), v = await mk('pack2@t.com'), uo = as(u); await kyc('pack@t.com');
+  // sem emissor só o pacote aparece; com emissor aparecem os dois
+  const offList = (await uo.call('GET', '/products?kind=mix')).data; assert.ok(offList.some((x) => x.id === pid && x.manual === true && x.available)); assert.ok(!offList.some((x) => x.id === cid));
+  const onList = (await u.call('GET', '/products?kind=mix')).data; assert.ok(onList.some((x) => x.id === pid)); assert.ok(onList.some((x) => x.id === cid && x.manual === false));
+  assert.ok(!JSON.stringify(onList).includes('issuer_product'), 'o código do emissor não vai para o cliente');
+  // cartão não passa pela entrega manual; pacote não passa pelo emissor
+  assert.equal((await u.call('POST', '/orders', { product_id: cid, qty: 1 }, K())).status, 404); assert.equal((await u.call('POST', '/mix/orders', { product_id: pid }, K())).status, 404);
+  // sem saldo: 402 e nada muda
+  assert.equal((await u.call('POST', '/orders', { product_id: pid }, K())).status, 402); assert.equal(await stock(pid), 2); assert.equal(await bal(u), 0);
+  await fund(u, 5000);
+  const key = crypto.randomUUID(), rs = await Promise.all([1, 2, 3].map(() => u.call('POST', '/orders', { product_id: pid }, { 'Idempotency-Key': key })));
+  assert.deepEqual([...new Set(rs.map((x) => x.status))], [200]); assert.equal(new Set(rs.map((x) => x.data.id)).size, 1, 'mesma compra, um único pedido');
+  const o = rs[0].data; assert.equal(o.status, 'pending'); assert.equal(o.total_cents, 3000); assert.equal(await bal(u), 2000, 'cobrou uma vez'); assert.equal(await stock(pid), 1);
+  assert.equal((await db.get('SELECT kind FROM orders WHERE id=?', [o.id])).kind, 'unit', 'mesmo fluxo de entrega manual');
+  // aparece na hora em Gerenciar pedidos (aguardando entrega) com cliente e produto; outro cliente não vê; cliente não entrega
+  const row = (await admin.call('GET', '/admin/orders?kind=unit&status=pending')).data.find((x) => x.id === o.id); assert.equal(row.email, 'pack@t.com'); assert.equal(row.product_name, 'Pacote Estudos Premium');
+  assert.equal((await v.call('GET', '/orders?kind=unit')).data.some((x) => x.id === o.id), false); assert.equal((await u.call('PATCH', '/admin/orders/' + o.id, { status: 'completed', note: 'x' })).status, 403);
+  // entrega: precisa de conteúdo, recusa número de cartão; só então conclui, avisa o cliente e libera o conteúdo em Minhas compras
+  assert.equal((await admin.call('PATCH', '/admin/orders/' + o.id, { status: 'completed', note: '' })).status, 400);
+  assert.equal((await admin.call('PATCH', '/admin/orders/' + o.id, { status: 'completed', note: 'cartão 4111 1111 1111 1111' })).status, 400);
+  assert.equal((await admin.call('PATCH', '/admin/orders/' + o.id, { status: 'completed', note: 'Acesse https://exemplo.com/aulas com o código ESTUDO-7788' })).status, 200);
+  const mine = (await u.call('GET', '/orders?kind=unit')).data.find((x) => x.id === o.id); assert.equal(mine.status, 'completed'); assert.match(mine.admin_note, /ESTUDO-7788/); assert.equal(mine.pack, true, 'a página MIX reconhece o pacote no histórico');
+  assert.ok((await u.call('GET', '/notifications')).data.some((n) => /entregue/.test(n.title))); assert.equal(await bal(u), 2000);
+  } finally { off.close(); }
+});
