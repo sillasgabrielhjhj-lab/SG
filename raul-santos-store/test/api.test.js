@@ -347,12 +347,12 @@ test('Pix ponta a ponta: QR + copia e cola, histórico, aprovação única, canc
   assert.equal((await u.call('GET', '/admin/deposit-stats')).status, 403, 'cliente não vê o painel');
 });
 
-test('Pix direto (sem provedor): código com a chave do dono, comprovante único, só o admin credita e uma única vez', async () => {
+test('Pix direto (sem provedor): código com a chave do dono, aviso "já paguei", só o admin credita e uma única vez', async () => {
   // mesma base, app sem Mercado Pago: o modo "Pix direto" liga quando o admin cadastra a chave
   const off = await listen(createApp({ db, config: { ...cfg, mp: { ...cfg.mp, token: '' } } })), B = `http://127.0.0.1:${off.address().port}/api`;
   const as = (c) => Object.assign(new Client(), { cookie: c.cookie, base: B });
   const adm = as(admin), u = as(await mk('direto@t.com')), v = as(await mk('direto2@t.com'));
-  const E2E = 'E18236120202612231632A1B2C3D4E5F', set = (b) => adm.call('PUT', '/admin/settings', { commission_percent: 10, min_payout_cents: 100, ...b });
+  const set = (b) => adm.call('PUT', '/admin/settings', { commission_percent: 10, min_payout_cents: 100, ...b });
   // normalização da chave
   assert.equal(pixKey('123E4567-E12B-12D1-A456-426655440000'), '123e4567-e12b-12d1-a456-426655440000'); assert.equal(pixKey('A@B.com'), 'a@b.com');
   assert.equal(pixKey('+5511999998888'), '+5511999998888'); assert.equal(pixKey('123.456.789-09'), '12345678909'); assert.equal(pixKey('abc'), null); assert.equal(pixKey('11999998888x'), null);
@@ -373,16 +373,12 @@ test('Pix direto (sem provedor): código com a chave do dono, comprovante único
   assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM deposits WHERE client_key='k-direto-0001'")).n, 1);
   assert.equal(await bal(u), 0, 'gerar o código não credita');
   assert.equal((await v.call('GET', '/deposits/' + d.id)).status, 404, 'outro cliente não lê o depósito');
-  // comprovante: formato, dono, normalização, uma vez só e nunca credita
-  assert.equal((await u.call('POST', `/deposits/${d.id}/proof`, { code: 'abc' })).status, 400);
-  assert.equal((await v.call('POST', `/deposits/${d.id}/proof`, { code: E2E })).status, 404);
-  const pr = await u.call('POST', `/deposits/${d.id}/proof`, { code: E2E.toLowerCase() });
-  assert.equal(pr.status, 200); assert.equal(pr.data.status, 'review'); assert.equal(pr.data.provider_ref, E2E);
+  // "Já paguei": só avisa o admin (vai para análise); é do dono, pode repetir e nunca credita
+  assert.equal((await v.call('POST', `/deposits/${d.id}/paid`)).status, 404, 'outro cliente não mexe no depósito');
+  const pr = await u.call('POST', `/deposits/${d.id}/paid`); assert.equal(pr.status, 200); assert.equal(pr.data.status, 'review');
+  assert.equal((await u.call('POST', `/deposits/${d.id}/paid`)).data.status, 'review', 'repetir o aviso não dá erro');
   assert.equal(await bal(u), 0, 'dizer que pagou não credita');
-  assert.equal((await u.call('POST', `/deposits/${d.id}/proof`, { code: E2E })).status, 409);
-  const dv = (await v.call('POST', '/deposits', { amount_cents: 700 }, K())).data;
-  assert.equal((await v.call('POST', `/deposits/${dv.id}/proof`, { code: E2E })).status, 409, 'o mesmo comprovante não vale duas vezes');
-  assert.equal((await v.call('GET', '/deposits/' + dv.id)).data.status, 'pending');
+  const dv = (await v.call('POST', '/deposits', { amount_cents: 700 }, K())).data; assert.equal(dv.status, 'pending');
   // só o admin confirma; concorrência credita uma única vez
   assert.equal((await u.call('PATCH', '/admin/deposits/' + d.id, { status: 'confirmed' })).status, 403);
   assert.equal((await adm.call('PATCH', '/admin/deposits/' + d.id, { status: 'paid' })).status, 400);
@@ -399,8 +395,8 @@ test('Pix direto (sem provedor): código com a chave do dono, comprovante único
   assert.equal((await adm.call('PATCH', '/admin/deposits/' + dv.id, { status: 'failed' })).status, 200); assert.equal(await bal(v), 0);
   assert.equal((await adm.call('PATCH', '/admin/deposits/' + dv.id, { status: 'confirmed' })).status, 409, 'recusada não credita depois');
   assert.ok((await v.call('GET', '/notifications')).data.some((n) => /não confirmada/.test(n.title)));
-  const rows = (await adm.call('GET', '/admin/deposits')).data; assert.equal(rows.find((x) => x.id === d.id).provider_ref, E2E);
-  const acts = (await adm.call('GET', '/admin/logs')).data.map((l) => l.action); for (const a of ['deposit.proof', 'admin.deposit_confirm', 'admin.deposit_reject']) assert.ok(acts.includes(a), a);
+  const rows = (await adm.call('GET', '/admin/deposits')).data; assert.equal(rows.find((x) => x.id === d.id).name, 'User direto@t.com');
+  const acts = (await adm.call('GET', '/admin/logs')).data.map((l) => l.action); for (const a of ['deposit.paid_claim', 'admin.deposit_confirm', 'admin.deposit_reject']) assert.ok(acts.includes(a), a);
   // desligar: chave vazia
   assert.equal((await set({ pix_key: '' })).status, 200);
   assert.equal((await u.call('POST', '/deposits', { amount_cents: 5000 }, K())).status, 503); assert.equal((await u.call('GET', '/me')).data.pix_mode, null);
