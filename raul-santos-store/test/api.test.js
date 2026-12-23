@@ -6,6 +6,7 @@ import pg from 'pg';
 import { openDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { loadConfig, bootstrapAdmin } from '../server/config.js';
+import { brcode, pixKey } from '../server/providers.js';
 
 // Doubles de teste dos serviços externos (provedor Pix e emissor). Só existem aqui, nunca no produto.
 const PIXKEY = '11111111-2222-4333-8444-555555555555'; let pixMode = 'ok'; // pixMode: ok | wrongkey | wrongamount | badcrc | nocode
@@ -43,9 +44,9 @@ const srv = await listen(createApp({ db, config: cfg })); const API = `http://12
 after(async () => { srv.close(); ext.close(); await db.close(); });
 
 class Client {
-  cookie = '';
+  cookie = ''; base = API;
   async call(method, path, body, headers = {}) {
-    const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json', ...(this.cookie && { cookie: this.cookie }), ...headers }, body: body && JSON.stringify(body) });
+    const r = await fetch(this.base + path, { method, headers: { 'Content-Type': 'application/json', ...(this.cookie && { cookie: this.cookie }), ...headers }, body: body && JSON.stringify(body) });
     const sc = r.headers.get('set-cookie'); if (sc) this.cookie = sc.split(';')[0];
     return { status: r.status, data: await r.json() };
   }
@@ -344,4 +345,64 @@ test('Pix ponta a ponta: QR + copia e cola, histórico, aprovação única, canc
   const all = (await admin.call('GET', '/admin/deposits')).data; const row = all.find((x) => x.id === a.id);
   assert.equal(row.email, 'e2e@t.com'); assert.equal(row.provider, 'mercadopago'); assert.equal(row.status, 'confirmed'); assert.ok(row.confirmed_at);
   assert.equal((await u.call('GET', '/admin/deposit-stats')).status, 403, 'cliente não vê o painel');
+});
+
+test('Pix direto (sem provedor): código com a chave do dono, comprovante único, só o admin credita e uma única vez', async () => {
+  // mesma base, app sem Mercado Pago: o modo "Pix direto" liga quando o admin cadastra a chave
+  const off = await listen(createApp({ db, config: { ...cfg, mp: { ...cfg.mp, token: '' } } })), B = `http://127.0.0.1:${off.address().port}/api`;
+  const as = (c) => Object.assign(new Client(), { cookie: c.cookie, base: B });
+  const adm = as(admin), u = as(await mk('direto@t.com')), v = as(await mk('direto2@t.com'));
+  const E2E = 'E18236120202612231632A1B2C3D4E5F', set = (b) => adm.call('PUT', '/admin/settings', { commission_percent: 10, min_payout_cents: 100, ...b });
+  // normalização da chave
+  assert.equal(pixKey('123E4567-E12B-12D1-A456-426655440000'), '123e4567-e12b-12d1-a456-426655440000'); assert.equal(pixKey('A@B.com'), 'a@b.com');
+  assert.equal(pixKey('+5511999998888'), '+5511999998888'); assert.equal(pixKey('123.456.789-09'), '12345678909'); assert.equal(pixKey('abc'), null); assert.equal(pixKey('11999998888x'), null);
+  // sem chave cadastrada: recarga desligada
+  assert.equal((await u.call('POST', '/deposits', { amount_cents: 5000 }, K())).status, 503); assert.equal((await u.call('GET', '/me')).data.pix_mode, null);
+  assert.equal((await u.call('GET', '/admin/settings')).status, 403, 'cliente não vê as configurações');
+  assert.equal((await set({ pix_key: 'chave errada' })).status, 400);
+  assert.equal((await set({ pix_key: PIXKEY, pix_name: 'Raul Santos Store ação', pix_city: 'São Paulo' })).status, 200);
+  assert.equal((await set({})).status, 200); // salvar só comissão/saque não apaga a chave
+  const cf = (await adm.call('GET', '/admin/settings')).data; assert.deepEqual([cf.pix_key, cf.pix_name, cf.pix_city], [PIXKEY, 'RAUL SANTOS STORE ACAO', 'SAO PAULO']);
+  const me = (await u.call('GET', '/me')).data; assert.equal(me.pix_mode, 'manual'); assert.equal(me.payments_enabled, true);
+  // gera o código com a chave, o valor, o nome e a cidade configurados; repetir a chave de idempotência não cria outro
+  const r1 = await u.call('POST', '/deposits', { amount_cents: 5000 }, { 'Idempotency-Key': 'k-direto-0001' }), d = r1.data;
+  assert.equal(r1.status, 200); assert.equal(d.provider, 'pix_direto'); assert.equal(d.status, 'pending'); assert.equal(d.provider_ref, null);
+  assert.deepEqual(brcode(d.qr_code), { crcOk: true, key: PIXKEY, amountCents: 5000 });
+  for (const x of ['5922RAUL SANTOS STORE ACAO', '6009SAO PAULO', 'RS' + d.id]) assert.ok(d.qr_code.includes(x), x);
+  assert.equal((await u.call('POST', '/deposits', { amount_cents: 5000 }, { 'Idempotency-Key': 'k-direto-0001' })).data.id, d.id);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM deposits WHERE client_key='k-direto-0001'")).n, 1);
+  assert.equal(await bal(u), 0, 'gerar o código não credita');
+  assert.equal((await v.call('GET', '/deposits/' + d.id)).status, 404, 'outro cliente não lê o depósito');
+  // comprovante: formato, dono, normalização, uma vez só e nunca credita
+  assert.equal((await u.call('POST', `/deposits/${d.id}/proof`, { code: 'abc' })).status, 400);
+  assert.equal((await v.call('POST', `/deposits/${d.id}/proof`, { code: E2E })).status, 404);
+  const pr = await u.call('POST', `/deposits/${d.id}/proof`, { code: E2E.toLowerCase() });
+  assert.equal(pr.status, 200); assert.equal(pr.data.status, 'review'); assert.equal(pr.data.provider_ref, E2E);
+  assert.equal(await bal(u), 0, 'dizer que pagou não credita');
+  assert.equal((await u.call('POST', `/deposits/${d.id}/proof`, { code: E2E })).status, 409);
+  const dv = (await v.call('POST', '/deposits', { amount_cents: 700 }, K())).data;
+  assert.equal((await v.call('POST', `/deposits/${dv.id}/proof`, { code: E2E })).status, 409, 'o mesmo comprovante não vale duas vezes');
+  assert.equal((await v.call('GET', '/deposits/' + dv.id)).data.status, 'pending');
+  // só o admin confirma; concorrência credita uma única vez
+  assert.equal((await u.call('PATCH', '/admin/deposits/' + d.id, { status: 'confirmed' })).status, 403);
+  assert.equal((await adm.call('PATCH', '/admin/deposits/' + d.id, { status: 'paid' })).status, 400);
+  const mpDep = (await (await mk('mp-dir@t.com')).call('POST', '/deposits', { amount_cents: 1000 }, K())).data;
+  assert.equal((await adm.call('PATCH', '/admin/deposits/' + mpDep.id, { status: 'confirmed' })).status, 409, 'depósito do provedor não é confirmado à mão');
+  const rs = await Promise.all([1, 2, 3].map(() => adm.call('PATCH', '/admin/deposits/' + d.id, { status: 'confirmed' })));
+  assert.deepEqual(rs.map((x) => x.status).sort(), [200, 409, 409]); assert.equal(await bal(u), 5000);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM ledger WHERE type='deposit' AND ref_id=?", [d.id])).n, 1);
+  assert.equal((await adm.call('PATCH', '/admin/deposits/' + d.id, { status: 'failed' })).status, 409, 'confirmada não volta atrás');
+  const nt = (await u.call('GET', '/notifications')).data; assert.ok(nt.some((n) => /aprovada/.test(n.title) && /R\$\s?50,00/.test(n.body)));
+  // confirmar direto de "aguardando" (sem comprovante) e recusar
+  const d2 = (await u.call('POST', '/deposits', { amount_cents: 2500 }, K())).data;
+  assert.equal((await adm.call('PATCH', '/admin/deposits/' + d2.id, { status: 'confirmed' })).status, 200); assert.equal(await bal(u), 7500);
+  assert.equal((await adm.call('PATCH', '/admin/deposits/' + dv.id, { status: 'failed' })).status, 200); assert.equal(await bal(v), 0);
+  assert.equal((await adm.call('PATCH', '/admin/deposits/' + dv.id, { status: 'confirmed' })).status, 409, 'recusada não credita depois');
+  assert.ok((await v.call('GET', '/notifications')).data.some((n) => /não confirmada/.test(n.title)));
+  const rows = (await adm.call('GET', '/admin/deposits')).data; assert.equal(rows.find((x) => x.id === d.id).provider_ref, E2E);
+  const acts = (await adm.call('GET', '/admin/logs')).data.map((l) => l.action); for (const a of ['deposit.proof', 'admin.deposit_confirm', 'admin.deposit_reject']) assert.ok(acts.includes(a), a);
+  // desligar: chave vazia
+  assert.equal((await set({ pix_key: '' })).status, 200);
+  assert.equal((await u.call('POST', '/deposits', { amount_cents: 5000 }, K())).status, 503); assert.equal((await u.call('GET', '/me')).data.pix_mode, null);
+  off.close();
 });
