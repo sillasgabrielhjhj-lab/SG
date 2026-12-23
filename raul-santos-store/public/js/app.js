@@ -1,7 +1,7 @@
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const brl = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
-const dt = (s) => (s ? new Date(s.replace(' ', 'T') + 'Z').toLocaleString('pt-BR') : '—');
+const dt = (s) => (s ? new Date(s).toLocaleString('pt-BR') : '—');
 const ST = { pending: 'Pendente', processing: 'Em andamento', completed: 'Concluído', cancelled: 'Cancelado', confirmed: 'Confirmado', failed: 'Falhou', review: 'Em análise', active: 'Ativa', blocked: 'Bloqueada', requested: 'Solicitado', paid: 'Pago', rejected: 'Rejeitado', available: 'Disponível', approved: 'Aprovado', none: 'Não verificado', frozen: 'Congelado' };
 const tag = (s) => `<span class="tag ${esc(s)}">${esc(ST[s] || s)}</span>`;
 let me = null;

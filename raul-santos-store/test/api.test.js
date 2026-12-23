@@ -2,9 +2,10 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import pg from 'pg';
 import { openDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
-import { loadConfig, bootstrapAdmin } from '../server/index.js';
+import { loadConfig, bootstrapAdmin } from '../server/config.js';
 
 // Doubles de teste dos serviços externos (provedor Pix e emissor). Só existem aqui, nunca no produto.
 const payments = new Map(); let nextId = 1000, issued = 0;
@@ -21,10 +22,13 @@ const ext = await listen(async (req, res) => {
 });
 const base = `http://127.0.0.1:${ext.address().port}`;
 const SECRET = 'whsec';
-const cfg = { ...loadConfig({ ADMIN_EMAIL: 'admin@t.com', ADMIN_PASSWORD: 'senha-admin-123', MP_ACCESS_TOKEN: 'tok', MP_WEBHOOK_SECRET: SECRET, MP_API_BASE: base, CARD_ISSUER_URL: base, CARD_ISSUER_KEY: 'k', REGISTER_LIMIT_PER_HOUR: '1000' }) };
-const db = openDb(':memory:'); bootstrapAdmin(db, cfg);
+// Por padrão roda em Postgres embutido (PGlite). TEST_DATABASE_URL=postgres://... roda num Postgres real (APAGA o schema public!).
+const TEST_URL = process.env.TEST_DATABASE_URL || '';
+if (TEST_URL) { const c = new pg.Client({ connectionString: TEST_URL }); await c.connect(); await c.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public'); await c.end(); }
+const cfg = { ...loadConfig({ DATABASE_URL: TEST_URL, DB_PATH: 'memory://', ADMIN_EMAIL: 'admin@t.com', ADMIN_PASSWORD: 'senha-admin-123', MP_ACCESS_TOKEN: 'tok', MP_WEBHOOK_SECRET: SECRET, MP_API_BASE: base, CARD_ISSUER_URL: base, CARD_ISSUER_KEY: 'k', REGISTER_LIMIT_PER_HOUR: '1000' }) };
+const db = await openDb(cfg); await bootstrapAdmin(db, cfg);
 const srv = await listen(createApp({ db, config: cfg })); const API = `http://127.0.0.1:${srv.address().port}/api`;
-after(() => { srv.close(); ext.close(); });
+after(async () => { srv.close(); ext.close(); await db.close(); });
 
 class Client {
   cookie = '';
@@ -71,7 +75,7 @@ test('recarga: webhook inválido não credita; válido credita uma única vez (i
   payments.get(d.provider_ref).status = 'approved';
   await Promise.all([1, 2, 3, 4, 5].map(() => webhook(d.provider_ref)));
   assert.equal(await bal(u), 2500); assert.equal((await u.call('GET', '/deposits/' + d.id)).data.status, 'confirmed');
-  assert.equal(db.prepare("SELECT COUNT(*) n FROM ledger WHERE type='deposit' AND user_id=?").get(d.user_id).n, 1);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM ledger WHERE type='deposit' AND user_id=?", [d.user_id])).n, 1);
 });
 test('valor divergente do provedor vai para análise e não credita', async () => {
   const u = await mk('div@t.com'); const d = (await u.call('POST', '/deposits', { amount_cents: 1000 }, { 'Idempotency-Key': 'k-div-12345' })).data;
@@ -85,7 +89,7 @@ test('IDOR: usuário não lê depósito de outro', async () => {
 test('compra de unidade: debita, baixa estoque, registra histórico e dashboard real', async () => {
   const u = await mk('buy@t.com'); await fund(u, 5000);
   const o = (await u.call('POST', '/orders', { product_id: 1, qty: 2 })).data; assert.equal(o.total_cents, 2000);
-  assert.equal(await bal(u), 3000); assert.equal(db.prepare('SELECT stock FROM products WHERE id=1').get().stock, 3);
+  assert.equal(await bal(u), 3000); assert.equal((await db.get('SELECT stock FROM products WHERE id=1')).stock, 3);
   const d = (await u.call('GET', '/dashboard')).data; assert.equal(d.units_bought, 2); assert.equal(d.recent_purchases.length, 1);
   assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 4 })).status, 409, 'estoque insuficiente');
 });
@@ -131,4 +135,40 @@ test('usuário bloqueado não opera; logs registram operações', async () => {
 test('CSRF: origem diferente é rejeitada', async () => {
   const r = await fetch(API + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'http://evil.com' }, body: '{}' });
   assert.equal(r.status, 403);
+});
+
+test('concorrência: gasto duplo, corrida por estoque e saque duplicado', async () => {
+  const pid = (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Race', price_cents: 1000, stock: 10 })).data.id;
+  const u = await mk('race@t.com'); await fund(u, 1000);
+  const rs = await Promise.all([1, 2, 3, 4, 5].map(() => u.call('POST', '/orders', { product_id: pid, qty: 1 })));
+  assert.deepEqual(rs.map((r) => r.status).sort(), [200, 402, 402, 402, 402], 'saldo de 1 compra => 1 pedido'); assert.equal(await bal(u), 0);
+
+  const last = (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Ultima', price_cents: 100, stock: 1 })).data.id;
+  const buyers = []; for (let i = 0; i < 5; i++) { const b = await mk(`stk${i}@t.com`); await fund(b, 1000); buyers.push(b); }
+  const sr = await Promise.all(buyers.map((b) => b.call('POST', '/orders', { product_id: last, qty: 1 })));
+  assert.deepEqual(sr.map((r) => r.status).sort(), [200, 409, 409, 409, 409]); assert.equal((await db.get('SELECT stock FROM products WHERE id=?', [last])).stock, 0);
+  assert.equal((await db.get("SELECT COUNT(*)::int AS n FROM orders WHERE product_id=? AND status='completed'", [last])).n, 1);
+
+  const aff = await mk('aff2@t.com'); const code = (await aff.call('POST', '/affiliate', { pix_key: 'p@x' })).data.code;
+  const ref = await mk('ref2@t.com', code); await fund(ref, 2000); await ref.call('POST', '/orders', { product_id: pid, qty: 1 }).catch(() => {});
+  await ref.call('POST', '/orders', { product_id: (await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Comissao', price_cents: 2000, stock: null })).data.id, qty: 1 });
+  await admin.call('PUT', '/admin/settings', { commission_percent: 10, min_payout_cents: 100 });
+  const pr = await Promise.all([aff.call('POST', '/affiliate/payouts'), aff.call('POST', '/affiliate/payouts'), aff.call('POST', '/affiliate/payouts')]);
+  assert.deepEqual(pr.map((r) => r.status).sort(), [200, 409, 409], 'cliques simultâneos => 1 saque');
+  assert.equal((await db.get('SELECT COUNT(*)::int AS n FROM payouts WHERE affiliate_id=(SELECT id FROM users WHERE email=?)', ['aff2@t.com'])).n, 1);
+});
+
+test('formato Vercel: api/index.js com req.body já parseado (só com Postgres real)', { skip: !TEST_URL }, async () => {
+  Object.assign(process.env, { DATABASE_URL: TEST_URL, ADMIN_EMAIL: 'admin@t.com', ADMIN_PASSWORD: 'senha-admin-123', VERCEL: '1' });
+  const { default: vercelHandler } = await import('../api/index.js');
+  const s = await listen(async (req, res) => { // emula os helpers da Vercel: o corpo é lido antes e entregue em req.body
+    let b = ''; for await (const ch of req) b += ch; if (b) req.body = JSON.parse(b); await vercelHandler(req, res);
+  });
+  const url = `http://127.0.0.1:${s.address().port}/api`;
+  const lg = await fetch(url + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '9.9.9.9' }, body: JSON.stringify({ email: 'admin@t.com', password: 'senha-admin-123' }) });
+  assert.equal(lg.status, 200); assert.match(lg.headers.get('set-cookie'), /HttpOnly.*Secure|Secure.*HttpOnly/);
+  const me = await fetch(url + '/me', { headers: { cookie: lg.headers.get('set-cookie').split(';')[0] } });
+  assert.equal((await me.json()).role, 'admin');
+  assert.equal((await fetch(url + '/inexistente')).status, 404);
+  s.close();
 });

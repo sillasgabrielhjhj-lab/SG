@@ -1,7 +1,6 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, normalize, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tx } from './db.js';
 import { HttpError, sha, token, hashPw, checkPw, audit, str, int, limit } from './lib.js';
 import { paymentProvider, cardIssuer } from './providers.js';
 
@@ -12,276 +11,292 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 export function createApp({ db, config }) {
   const pay = paymentProvider(config), issuer = cardIssuer(config);
   const routes = [];
-  const R = (m, p, auth, h) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), auth, h });
-  const get = (k, d) => db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value ?? d;
-  const rate = () => Number(get('commission_percent', config.commissionPercent));
+  const R = (m, p, auth, h) => routes.push({ m, re: new RegExp('^' + p.replace(/:id/g, '(?<id>\\d{1,12})').replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), auth, h });
+  // Dentro de transação, SEMPRE use o handle `d` da transação (nunca abrir 2ª conexão do pool enquanto segura uma).
+  const setting = async (d, k, def) => (await d.get('SELECT value FROM settings WHERE key=?', [k]))?.value ?? def;
+  const rate = async (d = db) => Number(await setting(d, 'commission_percent', config.commissionPercent));
+  const minPayout = async (d = db) => Number(await setting(d, 'min_payout_cents', config.minPayout));
 
-  // ---------- núcleo financeiro ----------
-  function ledger(userId, delta, type, refType, refId) {
-    if (delta < 0) {
-      if (db.prepare('UPDATE users SET balance_cents=balance_cents+? WHERE id=? AND balance_cents>=-?').run(delta, userId, delta).changes !== 1)
-        throw new HttpError(402, 'Saldo insuficiente');
-    } else db.prepare('UPDATE users SET balance_cents=balance_cents+? WHERE id=?').run(delta, userId);
-    const bal = db.prepare('SELECT balance_cents b FROM users WHERE id=?').get(userId).b;
-    db.prepare('INSERT INTO ledger(user_id,type,amount_cents,balance_after,ref_type,ref_id) VALUES(?,?,?,?,?,?)').run(userId, type, delta, bal, refType, refId);
+  // ---------- núcleo financeiro (todas as escritas atômicas, em transação, com travas de linha) ----------
+  async function ledger(d, userId, delta, type, refType, refId) {
+    const r = delta < 0
+      ? await d.get('UPDATE users SET balance_cents=balance_cents+? WHERE id=? AND balance_cents>=? RETURNING balance_cents', [delta, userId, -delta])
+      : await d.get('UPDATE users SET balance_cents=balance_cents+? WHERE id=? RETURNING balance_cents', [delta, userId]);
+    if (!r) throw new HttpError(delta < 0 ? 402 : 404, delta < 0 ? 'Saldo insuficiente' : 'Usuário não encontrado');
+    await d.run('INSERT INTO ledger(user_id,type,amount_cents,balance_after,ref_type,ref_id) VALUES(?,?,?,?,?,?)', [userId, type, delta, r.balance_cents, refType, refId]);
   }
-  function accrue(order) {
-    const ref = db.prepare('SELECT affiliate_id a FROM referrals WHERE referred_user_id=?').get(order.user_id);
+  async function accrue(d, order) {
+    const ref = await d.get('SELECT affiliate_id FROM referrals WHERE referred_user_id=?', [order.user_id]);
     if (!ref) return;
-    const r = rate(), amt = Math.floor(order.total_cents * r / 100);
-    if (amt > 0) db.prepare('INSERT OR IGNORE INTO commissions(affiliate_id,order_id,referred_user_id,amount_cents,rate_percent) VALUES(?,?,?,?,?)').run(ref.a, order.id, order.user_id, amt, r);
+    const r = await rate(d), amt = Math.floor(order.total_cents * r / 100);
+    if (amt > 0) await d.run('INSERT INTO commissions(affiliate_id,order_id,referred_user_id,amount_cents,rate_percent) VALUES(?,?,?,?,?) ON CONFLICT(order_id) DO NOTHING', [ref.affiliate_id, order.id, order.user_id, amt, r]);
   }
-  function confirmDeposit(depId, pr) {
-    return tx(db, () => {
-      const d = db.prepare('SELECT * FROM deposits WHERE id=?').get(depId);
-      if (!d || d.status !== 'pending') return d; // já processado: proteção contra duplicidade
-      if (pr.status === 'approved') {
-        if (pr.amountCents !== d.amount_cents) { db.prepare("UPDATE deposits SET status='review' WHERE id=?").run(d.id); audit(db, d.user_id, 'deposit.amount_mismatch', { id: d.id }); return d; }
-        db.prepare("UPDATE deposits SET status='confirmed',confirmed_at=datetime('now') WHERE id=? AND status='pending'").run(d.id);
-        ledger(d.user_id, d.amount_cents, 'deposit', 'deposit', d.id);
-        audit(db, d.user_id, 'deposit.confirmed', { id: d.id, amount: d.amount_cents });
-      } else if (['cancelled', 'rejected', 'expired'].includes(pr.status)) db.prepare("UPDATE deposits SET status='failed' WHERE id=?").run(d.id);
-      return db.prepare('SELECT * FROM deposits WHERE id=?').get(depId);
-    });
-  }
+  const confirmDeposit = (depId, pr) => db.tx(async (t) => {
+    const d = await t.get('SELECT * FROM deposits WHERE id=? FOR UPDATE', [depId]); // serializa webhooks/polls concorrentes do mesmo depósito
+    if (!d || d.status !== 'pending') return d; // já processado: proteção contra duplicidade
+    if (pr.status === 'approved') {
+      if (pr.amountCents !== d.amount_cents) { await t.run("UPDATE deposits SET status='review' WHERE id=?", [d.id]); await audit(t, d.user_id, 'deposit.amount_mismatch', { id: d.id }); }
+      else {
+        await t.run("UPDATE deposits SET status='confirmed',confirmed_at=now() WHERE id=? AND status='pending'", [d.id]);
+        await ledger(t, d.user_id, d.amount_cents, 'deposit', 'deposit', d.id);
+        await audit(t, d.user_id, 'deposit.confirmed', { id: d.id, amount: d.amount_cents });
+      }
+    } else if (['cancelled', 'rejected', 'expired'].includes(pr.status)) await t.run("UPDATE deposits SET status='failed' WHERE id=?", [d.id]);
+    return t.get('SELECT * FROM deposits WHERE id=?', [depId]);
+  });
   async function reconcile(d) {
     if (d.status !== 'pending' || !d.provider_ref || !pay.enabled) return d;
-    try { return confirmDeposit(d.id, await pay.getPayment(d.provider_ref)); } catch { return d; }
+    try { return await confirmDeposit(d.id, await pay.getPayment(d.provider_ref)); } catch { return d; }
   }
-  const setOrder = (o, status) => tx(db, () => {
-    const cur = db.prepare('SELECT * FROM orders WHERE id=?').get(o);
+  const setOrder = (id, status) => db.tx(async (t) => {
+    const cur = await t.get('SELECT * FROM orders WHERE id=? FOR UPDATE', [id]);
+    if (!cur) throw new HttpError(404, 'Pedido não encontrado');
     const ok = { pending: ['processing', 'completed', 'cancelled'], processing: ['completed', 'cancelled'] }[cur.status] || [];
     if (!ok.includes(status)) throw new HttpError(409, 'Transição de status inválida');
-    db.prepare("UPDATE orders SET status=?,updated_at=datetime('now') WHERE id=?").run(status, o);
+    await t.run('UPDATE orders SET status=?,updated_at=now() WHERE id=?', [status, id]);
     if (status === 'cancelled') {
-      ledger(cur.user_id, cur.total_cents, 'refund', 'order', o);
-      db.prepare('UPDATE products SET stock=stock+? WHERE id=? AND stock IS NOT NULL').run(cur.qty, cur.product_id);
+      await ledger(t, cur.user_id, cur.total_cents, 'refund', 'order', id);
+      await t.run('UPDATE products SET stock=stock+? WHERE id=? AND stock IS NOT NULL', [cur.qty, cur.product_id]);
     }
-    if (status === 'completed') accrue(cur);
+    if (status === 'completed') await accrue(t, cur);
     return { ...cur, status };
   });
 
   // ---------- auth ----------
   const cookie = (v, age) => `rs_session=${v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${config.secureCookie ? '; Secure' : ''}`;
-  function startSession(c, userId) {
+  async function startSession(c, userId) {
     const t = token();
-    db.prepare('INSERT INTO sessions(user_id,token_hash,expires_at) VALUES(?,?,?)').run(userId, sha(t), Date.now() + 7 * 864e5);
+    await db.run('INSERT INTO sessions(user_id,token_hash,expires_at) VALUES(?,?,?)', [userId, sha(t), Date.now() + 7 * 864e5]);
     c.headers['Set-Cookie'] = cookie(t, 7 * 86400);
+    if (Math.random() < 0.02) await db.run('DELETE FROM sessions WHERE expires_at<?', [Date.now()]);
   }
   const pub = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, status: u.status, kyc_status: u.kyc_status, balance_cents: u.balance_cents, created_at: u.created_at });
 
-  R('POST', '/api/auth/register', false, (c) => {
-    limit('reg' + c.ip, config.regLimit, 36e5);
+  R('POST', '/api/auth/register', false, async (c) => {
+    await limit(db, 'reg' + c.ip, config.regLimit, 36e5);
     const name = str(c.body.name, 2, 80, 'Nome'), email = str(c.body.email, 5, 120, 'E-mail').toLowerCase();
     if (!EMAIL.test(email)) throw new HttpError(400, 'E-mail inválido');
-    const pw = str(c.body.password, 10, 200, 'Senha (mín. 10 caracteres)');
-    if (db.prepare('SELECT 1 FROM users WHERE email=?').get(email)) throw new HttpError(409, 'E-mail já cadastrado');
-    const id = tx(db, () => {
-      const id = Number(db.prepare('INSERT INTO users(name,email,password_hash) VALUES(?,?,?)').run(name, email, hashPw(pw)).lastInsertRowid);
-      const aff = typeof c.body.ref === 'string' && db.prepare('SELECT user_id FROM affiliates WHERE code=?').get(c.body.ref.trim().toUpperCase());
-      if (aff && aff.user_id !== id) db.prepare('INSERT INTO referrals(affiliate_id,referred_user_id) VALUES(?,?)').run(aff.user_id, id);
-      audit(db, id, 'user.register', { referred: !!aff }, c.ip); return id;
+    const pw = str(c.body.password, 10, 200, 'Senha (mín. 10 caracteres)'), hash = await hashPw(pw);
+    const u = await db.tx(async (t) => {
+      const row = await t.get('INSERT INTO users(name,email,password_hash) VALUES(?,?,?) ON CONFLICT(email) DO NOTHING RETURNING *', [name, email, hash]);
+      if (!row) throw new HttpError(409, 'E-mail já cadastrado');
+      const aff = typeof c.body.ref === 'string' && await t.get('SELECT user_id FROM affiliates WHERE code=?', [c.body.ref.trim().toUpperCase()]);
+      if (aff && aff.user_id !== row.id) await t.run('INSERT INTO referrals(affiliate_id,referred_user_id) VALUES(?,?)', [aff.user_id, row.id]);
+      await audit(t, row.id, 'user.register', { referred: !!aff }, c.ip); return row;
     });
-    startSession(c, id); return pub(db.prepare('SELECT * FROM users WHERE id=?').get(id));
+    await startSession(c, u.id); return pub(u);
   });
-  R('POST', '/api/auth/login', false, (c) => {
+  R('POST', '/api/auth/login', false, async (c) => {
     const email = String(c.body.email || '').toLowerCase();
-    limit(`login${c.ip}${email}`, 8, 15 * 6e4);
-    const u = db.prepare('SELECT * FROM users WHERE email=?').get(email);
-    if (!u || !checkPw(String(c.body.password || ''), u.password_hash)) { audit(db, u?.id, 'login.failed', null, c.ip); throw new HttpError(401, 'E-mail ou senha incorretos'); }
-    startSession(c, u.id); audit(db, u.id, 'login.ok', null, c.ip); return pub(u);
+    await limit(db, `login${c.ip}${email}`, 8, 15 * 6e4);
+    const u = await db.get('SELECT * FROM users WHERE email=?', [email]);
+    if (!u || !(await checkPw(String(c.body.password || ''), u.password_hash))) { await audit(db, u?.id, 'login.failed', null, c.ip); throw new HttpError(401, 'E-mail ou senha incorretos'); }
+    await startSession(c, u.id); await audit(db, u.id, 'login.ok', null, c.ip); return pub(u);
   });
-  R('POST', '/api/auth/logout', true, (c) => { db.prepare('DELETE FROM sessions WHERE token_hash=?').run(sha(c.sess)); c.headers['Set-Cookie'] = cookie('', 0); return { ok: true }; });
+  R('POST', '/api/auth/logout', true, async (c) => { await db.run('DELETE FROM sessions WHERE token_hash=?', [sha(c.sess)]); c.headers['Set-Cookie'] = cookie('', 0); return { ok: true }; });
   R('GET', '/api/me', true, (c) => ({ ...pub(c.user), payments_enabled: pay.enabled, cards_enabled: issuer.enabled }));
-  R('PATCH', '/api/me', true, (c) => { db.prepare('UPDATE users SET name=? WHERE id=?').run(str(c.body.name, 2, 80, 'Nome'), c.user.id); return { ok: true }; });
-  R('POST', '/api/me/password', true, (c) => {
-    limit('pw' + c.user.id, 5, 36e5);
-    if (!checkPw(String(c.body.current || ''), c.user.password_hash)) throw new HttpError(401, 'Senha atual incorreta');
-    db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hashPw(str(c.body.password, 10, 200, 'Nova senha (mín. 10)')), c.user.id);
-    db.prepare('DELETE FROM sessions WHERE user_id=? AND token_hash<>?').run(c.user.id, sha(c.sess));
-    audit(db, c.user.id, 'password.changed', null, c.ip); return { ok: true };
+  R('PATCH', '/api/me', true, async (c) => { await db.run('UPDATE users SET name=? WHERE id=?', [str(c.body.name, 2, 80, 'Nome'), c.user.id]); return { ok: true }; });
+  R('POST', '/api/me/password', true, async (c) => {
+    await limit(db, 'pw' + c.user.id, 5, 36e5);
+    if (!(await checkPw(String(c.body.current || ''), c.user.password_hash))) throw new HttpError(401, 'Senha atual incorreta');
+    const hash = await hashPw(str(c.body.password, 10, 200, 'Nova senha (mín. 10)'));
+    await db.run('UPDATE users SET password_hash=? WHERE id=?', [hash, c.user.id]);
+    await db.run('DELETE FROM sessions WHERE user_id=? AND token_hash<>?', [c.user.id, sha(c.sess)]);
+    await audit(db, c.user.id, 'password.changed', null, c.ip); return { ok: true };
   });
-  R('POST', '/api/me/kyc', true, (c) => {
+  R('POST', '/api/me/kyc', true, async (c) => {
     if (!['none', 'rejected'].includes(c.user.kyc_status)) throw new HttpError(409, 'Verificação já solicitada');
-    db.prepare("UPDATE users SET kyc_status='pending' WHERE id=?").run(c.user.id); audit(db, c.user.id, 'kyc.requested', null, c.ip); return { ok: true };
+    await db.run("UPDATE users SET kyc_status='pending' WHERE id=?", [c.user.id]); await audit(db, c.user.id, 'kyc.requested', null, c.ip); return { ok: true };
   });
 
   // ---------- painel / catálogo / pedidos ----------
-  R('GET', '/api/dashboard', true, (c) => {
-    const u = c.user.id, one = (s) => db.prepare(s).get(u);
-    return {
-      balance_cents: c.user.balance_cents, status: c.user.status, kyc_status: c.user.kyc_status,
-      units_bought: one("SELECT COALESCE(SUM(qty),0) n FROM orders WHERE user_id=? AND kind='unit' AND status<>'cancelled'").n,
-      mix_orders: one("SELECT COUNT(*) n FROM orders WHERE user_id=? AND kind='mix'").n,
-      recent_purchases: db.prepare("SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind='unit' ORDER BY id DESC LIMIT 8").all(u),
-      recent_mix: db.prepare("SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind='mix' ORDER BY id DESC LIMIT 8").all(u),
-    };
+  R('GET', '/api/dashboard', true, async (c) => {
+    const u = [c.user.id];
+    const [units, mix, rp, rm] = await Promise.all([
+      db.get("SELECT COALESCE(SUM(qty),0)::int AS n FROM orders WHERE user_id=? AND kind='unit' AND status<>'cancelled'", u),
+      db.get("SELECT COUNT(*)::int AS n FROM orders WHERE user_id=? AND kind='mix'", u),
+      db.all("SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind='unit' ORDER BY id DESC LIMIT 8", u),
+      db.all("SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind='mix' ORDER BY id DESC LIMIT 8", u),
+    ]);
+    return { balance_cents: c.user.balance_cents, status: c.user.status, kyc_status: c.user.kyc_status, units_bought: units.n, mix_orders: mix.n, recent_purchases: rp, recent_mix: rm };
   });
-  R('GET', '/api/products', true, (c) => {
+  R('GET', '/api/products', true, async (c) => {
     const kind = c.url.searchParams.get('kind');
     if (!['unit', 'mix'].includes(kind)) throw new HttpError(400, 'kind inválido');
-    return db.prepare('SELECT id,kind,name,description,details,price_cents,stock FROM products WHERE active=1 AND kind=? ORDER BY id DESC').all(kind)
+    return (await db.all('SELECT id,kind,name,description,details,price_cents,stock FROM products WHERE active=1 AND kind=? ORDER BY id DESC', [kind]))
       .map((p) => ({ ...p, available: p.stock === null || p.stock > 0 }));
   });
-  R('POST', '/api/orders', true, (c) => {
+  R('POST', '/api/orders', true, async (c) => {
     if (c.user.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
     const pid = int(c.body.product_id, 1, 1e9, 'Produto'), qty = int(c.body.qty ?? 1, 1, 100, 'Quantidade');
-    return tx(db, () => {
-      const p = db.prepare('SELECT * FROM products WHERE id=? AND active=1').get(pid);
+    return db.tx(async (t) => {
+      const p = await t.get('SELECT * FROM products WHERE id=? AND active=1', [pid]);
       if (!p) throw new HttpError(404, 'Produto indisponível');
-      if (p.stock !== null && db.prepare('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?').run(qty, pid, qty).changes !== 1) throw new HttpError(409, 'Estoque insuficiente');
+      if (p.stock !== null && (await t.run('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?', [qty, pid, qty])).changes !== 1) throw new HttpError(409, 'Estoque insuficiente');
       const total = p.price_cents * qty, status = p.kind === 'unit' ? 'completed' : 'pending';
-      const id = Number(db.prepare('INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status) VALUES(?,?,?,?,?,?,?,?)').run(c.user.id, pid, p.kind, p.name, qty, p.price_cents, total, status).lastInsertRowid);
-      ledger(c.user.id, -total, 'purchase', 'order', id);
-      const o = db.prepare('SELECT * FROM orders WHERE id=?').get(id);
-      if (status === 'completed') accrue(o);
-      audit(db, c.user.id, 'order.created', { id, total }, c.ip); return o;
+      const o = await t.get('INSERT INTO orders(user_id,product_id,kind,product_name,qty,unit_price_cents,total_cents,status) VALUES(?,?,?,?,?,?,?,?) RETURNING *', [c.user.id, pid, p.kind, p.name, qty, p.price_cents, total, status]);
+      await ledger(t, c.user.id, -total, 'purchase', 'order', o.id); // lança erro 402 e desfaz tudo se o saldo não cobrir
+      if (status === 'completed') await accrue(t, o);
+      await audit(t, c.user.id, 'order.created', { id: o.id, total }, c.ip); return o;
     });
   });
-  R('GET', '/api/orders', true, (c) => {
-    const k = c.url.searchParams.get('kind') === 'mix' ? 'mix' : 'unit';
-    return db.prepare('SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind=? ORDER BY id DESC LIMIT 200').all(c.user.id, k);
-  });
-  R('POST', '/api/orders/:id/cancel', true, (c) => {
-    const o = db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(c.params.id, c.user.id);
+  R('GET', '/api/orders', true, (c) => db.all('SELECT id,product_name,qty,total_cents,status,created_at FROM orders WHERE user_id=? AND kind=? ORDER BY id DESC LIMIT 200', [c.user.id, c.url.searchParams.get('kind') === 'mix' ? 'mix' : 'unit']));
+  R('POST', '/api/orders/:id/cancel', true, async (c) => {
+    const o = await db.get('SELECT * FROM orders WHERE id=? AND user_id=?', [c.params.id, c.user.id]);
     if (!o || o.kind !== 'mix') throw new HttpError(404, 'Pedido não encontrado');
     if (o.status !== 'pending') throw new HttpError(409, 'Só pedidos pendentes podem ser cancelados');
-    audit(db, c.user.id, 'order.cancelled', { id: o.id }, c.ip); return setOrder(o.id, 'cancelled');
+    const r = await setOrder(o.id, 'cancelled'); await audit(db, c.user.id, 'order.cancelled', { id: o.id }, c.ip); return r;
   });
-  R('GET', '/api/ledger', true, (c) => db.prepare('SELECT type,amount_cents,balance_after,created_at FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100').all(c.user.id));
+  R('GET', '/api/ledger', true, (c) => db.all('SELECT type,amount_cents,balance_after,created_at FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100', [c.user.id]));
 
   // ---------- recarga ----------
   R('POST', '/api/deposits', true, async (c) => {
     if (c.user.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
     if (!pay.enabled) throw new HttpError(503, 'Provedor de pagamentos não configurado');
-    limit('dep' + c.user.id, 10, 36e5);
+    await limit(db, 'dep' + c.user.id, 10, 36e5);
     const amount = int(c.body.amount_cents, config.minDeposit, config.maxDeposit, 'Valor'), key = str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key');
-    const ex = db.prepare('SELECT * FROM deposits WHERE user_id=? AND client_key=?').get(c.user.id, key);
-    if (ex) return ex; // mesmo clique/requisição repetida: devolve o mesmo depósito
-    const id = Number(db.prepare("INSERT INTO deposits(user_id,amount_cents,provider,client_key) VALUES(?,?,'mercadopago',?)").run(c.user.id, amount, key).lastInsertRowid);
+    const ins = await db.get("INSERT INTO deposits(user_id,amount_cents,provider,client_key) VALUES(?,?,'mercadopago',?) ON CONFLICT(user_id,client_key) DO NOTHING RETURNING id", [c.user.id, amount, key]);
+    if (!ins) { // mesma chave de idempotência: devolve o depósito já criado, sem gerar outro Pix
+      const ex = await db.get('SELECT * FROM deposits WHERE user_id=? AND client_key=?', [c.user.id, key]);
+      if (ex.status === 'pending' && !ex.provider_ref) throw new HttpError(409, 'Pagamento em processamento. Tente novamente em instantes.');
+      return ex;
+    }
     try {
-      const r = await pay.createPix({ amountCents: amount, description: 'Recarga RAUL SANTOS STORE', email: c.user.email, reference: id, idempotencyKey: `dep-${id}` });
-      db.prepare('UPDATE deposits SET provider_ref=?,qr_code=?,qr_code_base64=?,expires_at=? WHERE id=?').run(r.ref, r.qr ?? null, r.qrBase64 ?? null, r.expiresAt ?? null, id);
-    } catch (e) { db.prepare("UPDATE deposits SET status='failed' WHERE id=?").run(id); throw e; }
-    audit(db, c.user.id, 'deposit.created', { id, amount }, c.ip);
-    return db.prepare('SELECT * FROM deposits WHERE id=?').get(id);
+      const r = await pay.createPix({ amountCents: amount, description: 'Recarga RAUL SANTOS STORE', email: c.user.email, reference: ins.id, idempotencyKey: `dep-${ins.id}` });
+      await db.run('UPDATE deposits SET provider_ref=?,qr_code=?,qr_code_base64=?,expires_at=? WHERE id=?', [r.ref, r.qr ?? null, r.qrBase64 ?? null, r.expiresAt ?? null, ins.id]);
+    } catch (e) { await db.run("UPDATE deposits SET status='failed' WHERE id=?", [ins.id]); throw e; }
+    await audit(db, c.user.id, 'deposit.created', { id: ins.id, amount }, c.ip);
+    return db.get('SELECT * FROM deposits WHERE id=?', [ins.id]);
   });
-  R('GET', '/api/deposits', true, (c) => db.prepare('SELECT id,amount_cents,status,created_at,confirmed_at FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 100').all(c.user.id));
+  R('GET', '/api/deposits', true, (c) => db.all('SELECT id,amount_cents,status,created_at,confirmed_at FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 100', [c.user.id]));
   R('GET', '/api/deposits/:id', true, async (c) => {
-    const d = db.prepare('SELECT * FROM deposits WHERE id=? AND user_id=?').get(c.params.id, c.user.id);
+    const d = await db.get('SELECT * FROM deposits WHERE id=? AND user_id=?', [c.params.id, c.user.id]);
     if (!d) throw new HttpError(404, 'Depósito não encontrado');
     return reconcile(d);
   });
   R('POST', '/api/webhooks/mercadopago', false, async (c) => {
     if (!pay.enabled) throw new HttpError(503, 'Não configurado');
+    const topic = c.url.searchParams.get('type') || c.url.searchParams.get('topic') || c.body?.type;
+    if (topic && topic !== 'payment') return { ok: true, ignored: true };
     const dataId = String(c.url.searchParams.get('data.id') || c.body?.data?.id || '');
-    if (!pay.verifyWebhook(dataId, c.headers_in)) { audit(db, null, 'webhook.bad_signature', null, c.ip); throw new HttpError(401, 'Assinatura inválida'); }
+    if (!pay.verifyWebhook(dataId, c.headers_in)) { await audit(db, null, 'webhook.bad_signature', null, c.ip); throw new HttpError(401, 'Assinatura inválida'); }
     const pr = await pay.getPayment(dataId); // confirmação direta no provedor: nunca confiamos no corpo do webhook
-    const d = db.prepare('SELECT id FROM deposits WHERE provider_ref=?').get(pr.ref);
-    if (d) confirmDeposit(d.id, pr);
+    const d = await db.get('SELECT id FROM deposits WHERE provider_ref=?', [pr.ref]);
+    if (d) await confirmDeposit(d.id, pr);
     return { ok: true };
   });
 
   // ---------- afiliados ----------
-  R('GET', '/api/affiliate', true, (c) => {
-    const a = db.prepare('SELECT * FROM affiliates WHERE user_id=?').get(c.user.id);
-    if (!a) return { enrolled: false, commission_percent: rate() };
-    const q = (s) => db.prepare(s).all(c.user.id);
-    return { enrolled: true, code: a.code, pix_key: a.pix_key, commission_percent: rate(), min_payout_cents: Number(get('min_payout_cents', config.minPayout)),
-      referrals: q('SELECT u.name,r.created_at FROM referrals r JOIN users u ON u.id=r.referred_user_id WHERE r.affiliate_id=? ORDER BY r.id DESC LIMIT 100'),
-      commissions: q('SELECT id,order_id,amount_cents,rate_percent,status,created_at FROM commissions WHERE affiliate_id=? ORDER BY id DESC LIMIT 100'),
-      payouts: q('SELECT id,amount_cents,pix_key,status,created_at,processed_at FROM payouts WHERE affiliate_id=? ORDER BY id DESC LIMIT 100'),
-      available_cents: db.prepare("SELECT COALESCE(SUM(amount_cents),0) s FROM commissions WHERE affiliate_id=? AND status='available'").get(c.user.id).s };
+  R('GET', '/api/affiliate', true, async (c) => {
+    const a = await db.get('SELECT * FROM affiliates WHERE user_id=?', [c.user.id]);
+    if (!a) return { enrolled: false, commission_percent: await rate() };
+    const u = [c.user.id];
+    const [referrals, commissions, payouts, avail, pc, mp] = await Promise.all([
+      db.all('SELECT u.name,r.created_at FROM referrals r JOIN users u ON u.id=r.referred_user_id WHERE r.affiliate_id=? ORDER BY r.id DESC LIMIT 100', u),
+      db.all('SELECT id,order_id,amount_cents,rate_percent,status,created_at FROM commissions WHERE affiliate_id=? ORDER BY id DESC LIMIT 100', u),
+      db.all('SELECT id,amount_cents,pix_key,status,created_at,processed_at FROM payouts WHERE affiliate_id=? ORDER BY id DESC LIMIT 100', u),
+      db.get("SELECT COALESCE(SUM(amount_cents),0)::bigint AS s FROM commissions WHERE affiliate_id=? AND status='available'", u),
+      rate(), minPayout()]);
+    return { enrolled: true, code: a.code, pix_key: a.pix_key, commission_percent: pc, min_payout_cents: mp, referrals, commissions, payouts, available_cents: avail.s };
   });
-  R('POST', '/api/affiliate', true, (c) => {
-    if (db.prepare('SELECT 1 FROM affiliates WHERE user_id=?').get(c.user.id)) throw new HttpError(409, 'Você já é afiliado');
-    const pix = str(c.body.pix_key, 3, 120, 'Chave Pix');
-    const code = token(4).toUpperCase();
-    db.prepare('INSERT INTO affiliates(user_id,code,pix_key) VALUES(?,?,?)').run(c.user.id, code, pix);
-    audit(db, c.user.id, 'affiliate.enrolled', null, c.ip); return { code };
+  R('POST', '/api/affiliate', true, async (c) => {
+    const pix = str(c.body.pix_key, 3, 120, 'Chave Pix'), code = token(4).toUpperCase();
+    const r = await db.get('INSERT INTO affiliates(user_id,code,pix_key) VALUES(?,?,?) ON CONFLICT(user_id) DO NOTHING RETURNING code', [c.user.id, code, pix]);
+    if (!r) throw new HttpError(409, 'Você já é afiliado');
+    await audit(db, c.user.id, 'affiliate.enrolled', null, c.ip); return { code };
   });
-  R('POST', '/api/affiliate/payouts', true, (c) => tx(db, () => {
-    const a = db.prepare('SELECT * FROM affiliates WHERE user_id=?').get(c.user.id);
+  R('POST', '/api/affiliate/payouts', true, (c) => db.tx(async (t) => {
+    const a = await t.get('SELECT * FROM affiliates WHERE user_id=? FOR UPDATE', [c.user.id]); // serializa cliques duplicados do mesmo afiliado
     if (!a) throw new HttpError(403, 'Não é afiliado');
-    const sum = db.prepare("SELECT COALESCE(SUM(amount_cents),0) s FROM commissions WHERE affiliate_id=? AND status='available'").get(c.user.id).s;
-    if (sum < Number(get('min_payout_cents', config.minPayout))) throw new HttpError(409, 'Valor abaixo do mínimo para saque');
-    const id = Number(db.prepare('INSERT INTO payouts(affiliate_id,amount_cents,pix_key) VALUES(?,?,?)').run(c.user.id, sum, a.pix_key).lastInsertRowid);
-    db.prepare("UPDATE commissions SET status='requested',payout_id=? WHERE affiliate_id=? AND status='available'").run(id, c.user.id);
-    audit(db, c.user.id, 'payout.requested', { id, sum }, c.ip); return { id, amount_cents: sum };
+    const { s } = await t.get("SELECT COALESCE(SUM(amount_cents),0)::bigint AS s FROM commissions WHERE affiliate_id=? AND status='available'", [c.user.id]);
+    if (s <= 0 || s < await minPayout(t)) throw new HttpError(409, 'Valor abaixo do mínimo para saque');
+    const p = await t.get('INSERT INTO payouts(affiliate_id,amount_cents,pix_key) VALUES(?,?,?) RETURNING id', [c.user.id, s, a.pix_key]);
+    await t.run("UPDATE commissions SET status='requested',payout_id=? WHERE affiliate_id=? AND status='available'", [p.id, c.user.id]);
+    await audit(t, c.user.id, 'payout.requested', { id: p.id, sum: s }, c.ip); return { id: p.id, amount_cents: s };
   }));
 
   // ---------- cartões (emissor autorizado) ----------
-  R('GET', '/api/cards', true, (c) => ({ enabled: issuer.enabled, cards: db.prepare('SELECT id,brand,last4,exp_month,exp_year,status,created_at FROM cards WHERE user_id=? ORDER BY id DESC').all(c.user.id) }));
+  R('GET', '/api/cards', true, async (c) => ({ enabled: issuer.enabled, cards: await db.all('SELECT id,brand,last4,exp_month,exp_year,status,created_at FROM cards WHERE user_id=? ORDER BY id DESC', [c.user.id]) }));
   R('POST', '/api/cards', true, async (c) => {
     if (!issuer.enabled) throw new HttpError(503, 'Emissor de cartões não configurado');
     const u = c.user;
     if (u.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
     if (u.kyc_status !== 'approved') throw new HttpError(403, 'Verificação de identidade (KYC) pendente');
-    limit('card' + u.id, 3, 864e5);
-    if (db.prepare("SELECT COUNT(*) n FROM cards WHERE user_id=? AND status<>'cancelled'").get(u.id).n >= 3) throw new HttpError(409, 'Limite de cartões atingido');
+    await limit(db, 'card' + u.id, 3, 864e5);
+    if ((await db.get("SELECT COUNT(*)::int AS n FROM cards WHERE user_id=? AND status<>'cancelled'", [u.id])).n >= 3) throw new HttpError(409, 'Limite de cartões atingido');
     const r = await issuer.create({ userId: u.id, holderName: u.name, idempotencyKey: str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key') });
-    db.prepare('INSERT OR IGNORE INTO cards(user_id,issuer_ref,brand,last4,exp_month,exp_year) VALUES(?,?,?,?,?,?)').run(u.id, r.ref, r.brand, r.last4, r.expMonth, r.expYear);
-    audit(db, u.id, 'card.issued', { last4: r.last4 }, c.ip); return { ok: true };
+    await db.run('INSERT INTO cards(user_id,issuer_ref,brand,last4,exp_month,exp_year) VALUES(?,?,?,?,?,?) ON CONFLICT(issuer_ref) DO NOTHING', [u.id, r.ref, r.brand, r.last4, r.expMonth, r.expYear]);
+    await audit(db, u.id, 'card.issued', { last4: r.last4 }, c.ip); return { ok: true };
   });
 
   // ---------- admin ----------
   const A = (m, p, h) => R(m, p, 'admin', h);
-  const list = (sql) => (c) => db.prepare(sql).all();
-  A('GET', '/api/admin/summary', () => ({
-    users: db.prepare('SELECT COUNT(*) n FROM users').get().n, balances: db.prepare('SELECT COALESCE(SUM(balance_cents),0) s FROM users').get().s,
-    deposits: db.prepare("SELECT COALESCE(SUM(amount_cents),0) s FROM deposits WHERE status='confirmed'").get().s,
-    sales: db.prepare("SELECT COALESCE(SUM(total_cents),0) s FROM orders WHERE status<>'cancelled'").get().s,
-    open_mix: db.prepare("SELECT COUNT(*) n FROM orders WHERE kind='mix' AND status IN('pending','processing')").get().n,
-    open_payouts: db.prepare("SELECT COUNT(*) n FROM payouts WHERE status='requested'").get().n,
-    kyc_pending: db.prepare("SELECT COUNT(*) n FROM users WHERE kyc_status='pending'").get().n,
+  const list = (sql) => () => db.all(sql);
+  const count = async (sql) => (await db.get(sql)).n;
+  A('GET', '/api/admin/summary', async () => ({
+    users: await count('SELECT COUNT(*)::int AS n FROM users'), balances: await count('SELECT COALESCE(SUM(balance_cents),0)::bigint AS n FROM users'),
+    deposits: await count("SELECT COALESCE(SUM(amount_cents),0)::bigint AS n FROM deposits WHERE status='confirmed'"),
+    sales: await count("SELECT COALESCE(SUM(total_cents),0)::bigint AS n FROM orders WHERE status<>'cancelled'"),
+    open_mix: await count("SELECT COUNT(*)::int AS n FROM orders WHERE kind='mix' AND status IN('pending','processing')"),
+    open_payouts: await count("SELECT COUNT(*)::int AS n FROM payouts WHERE status='requested'"),
+    kyc_pending: await count("SELECT COUNT(*)::int AS n FROM users WHERE kyc_status='pending'"),
   }));
   A('GET', '/api/admin/users', list('SELECT id,name,email,role,status,kyc_status,balance_cents,created_at FROM users ORDER BY id DESC LIMIT 500'));
-  A('PATCH', '/api/admin/users/:id', (c) => {
+  A('PATCH', '/api/admin/users/:id', async (c) => {
     const id = Number(c.params.id), b = c.body;
-    if (b.status !== undefined) { if (!['active', 'blocked'].includes(b.status)) throw new HttpError(400, 'status inválido'); if (id === c.user.id) throw new HttpError(400, 'Não bloqueie a si mesmo'); db.prepare('UPDATE users SET status=? WHERE id=?').run(b.status, id); if (b.status === 'blocked') db.prepare('DELETE FROM sessions WHERE user_id=?').run(id); }
-    if (b.kyc_status !== undefined) { if (!['none', 'pending', 'approved', 'rejected'].includes(b.kyc_status)) throw new HttpError(400, 'kyc inválido'); db.prepare('UPDATE users SET kyc_status=? WHERE id=?').run(b.kyc_status, id); }
-    audit(db, c.user.id, 'admin.user_update', { id, ...b }, c.ip); return { ok: true };
+    if (b.status !== undefined) {
+      if (!['active', 'blocked'].includes(b.status)) throw new HttpError(400, 'status inválido');
+      if (id === c.user.id) throw new HttpError(400, 'Não bloqueie a si mesmo');
+      await db.run('UPDATE users SET status=? WHERE id=?', [b.status, id]);
+      if (b.status === 'blocked') await db.run('DELETE FROM sessions WHERE user_id=?', [id]);
+    }
+    if (b.kyc_status !== undefined) {
+      if (!['none', 'pending', 'approved', 'rejected'].includes(b.kyc_status)) throw new HttpError(400, 'kyc inválido');
+      await db.run('UPDATE users SET kyc_status=? WHERE id=?', [b.kyc_status, id]);
+    }
+    await audit(db, c.user.id, 'admin.user_update', { id, ...b }, c.ip); return { ok: true };
   });
   const prod = (b) => [b.kind, str(b.name, 2, 120, 'Nome'), String(b.description ?? '').slice(0, 500), String(b.details ?? '').slice(0, 4000), int(b.price_cents, 1, 1e9, 'Preço'),
     b.stock === null || b.stock === undefined || b.stock === '' ? null : int(b.stock, 0, 1e9, 'Estoque'), b.active === false ? 0 : 1];
   A('GET', '/api/admin/products', list('SELECT * FROM products ORDER BY id DESC'));
-  A('POST', '/api/admin/products', (c) => {
+  A('POST', '/api/admin/products', async (c) => {
     if (!['unit', 'mix'].includes(c.body.kind)) throw new HttpError(400, 'kind inválido');
-    const id = Number(db.prepare('INSERT INTO products(kind,name,description,details,price_cents,stock,active) VALUES(?,?,?,?,?,?,?)').run(...prod(c.body)).lastInsertRowid);
-    audit(db, c.user.id, 'admin.product_create', { id }, c.ip); return { id };
+    const r = await db.get('INSERT INTO products(kind,name,description,details,price_cents,stock,active) VALUES(?,?,?,?,?,?,?) RETURNING id', prod(c.body));
+    await audit(db, c.user.id, 'admin.product_create', { id: r.id }, c.ip); return { id: r.id };
   });
-  A('PUT', '/api/admin/products/:id', (c) => {
+  A('PUT', '/api/admin/products/:id', async (c) => {
     if (!['unit', 'mix'].includes(c.body.kind)) throw new HttpError(400, 'kind inválido');
-    db.prepare('UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=? WHERE id=?').run(...prod(c.body), c.params.id);
-    audit(db, c.user.id, 'admin.product_update', { id: c.params.id }, c.ip); return { ok: true };
+    await db.run('UPDATE products SET kind=?,name=?,description=?,details=?,price_cents=?,stock=?,active=? WHERE id=?', [...prod(c.body), c.params.id]);
+    await audit(db, c.user.id, 'admin.product_update', { id: c.params.id }, c.ip); return { ok: true };
   });
   A('GET', '/api/admin/orders', list('SELECT o.*,u.email FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.id DESC LIMIT 300'));
-  A('PATCH', '/api/admin/orders/:id', (c) => { const r = setOrder(Number(c.params.id), String(c.body.status)); audit(db, c.user.id, 'admin.order_status', { id: c.params.id, status: c.body.status }, c.ip); return r; });
+  A('PATCH', '/api/admin/orders/:id', async (c) => { const r = await setOrder(Number(c.params.id), String(c.body.status)); await audit(db, c.user.id, 'admin.order_status', { id: c.params.id, status: c.body.status }, c.ip); return r; });
   A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
   A('GET', '/api/admin/payouts', list('SELECT p.*,u.email FROM payouts p JOIN users u ON u.id=p.affiliate_id ORDER BY p.id DESC LIMIT 300'));
-  A('PATCH', '/api/admin/payouts/:id', (c) => tx(db, () => {
-    const p = db.prepare('SELECT * FROM payouts WHERE id=?').get(c.params.id);
+  A('PATCH', '/api/admin/payouts/:id', (c) => db.tx(async (t) => {
+    const p = await t.get('SELECT * FROM payouts WHERE id=? FOR UPDATE', [c.params.id]);
     if (!p || p.status !== 'requested') throw new HttpError(409, 'Saque não pendente');
-    if (c.body.status === 'paid') db.prepare("UPDATE commissions SET status='paid' WHERE payout_id=?").run(p.id);
-    else if (c.body.status === 'rejected') db.prepare("UPDATE commissions SET status='available',payout_id=NULL WHERE payout_id=?").run(p.id);
+    if (c.body.status === 'paid') await t.run("UPDATE commissions SET status='paid' WHERE payout_id=?", [p.id]);
+    else if (c.body.status === 'rejected') await t.run("UPDATE commissions SET status='available',payout_id=NULL WHERE payout_id=?", [p.id]);
     else throw new HttpError(400, 'status inválido');
-    db.prepare("UPDATE payouts SET status=?,processed_at=datetime('now') WHERE id=?").run(c.body.status, p.id);
-    audit(db, c.user.id, 'admin.payout', { id: p.id, status: c.body.status }, c.ip); return { ok: true };
+    await t.run('UPDATE payouts SET status=?,processed_at=now() WHERE id=?', [c.body.status, p.id]);
+    await audit(t, c.user.id, 'admin.payout', { id: p.id, status: c.body.status }, c.ip); return { ok: true };
   }));
   A('GET', '/api/admin/cards', list('SELECT c.id,c.brand,c.last4,c.status,c.created_at,u.email FROM cards c JOIN users u ON u.id=c.user_id ORDER BY c.id DESC LIMIT 300'));
   A('PATCH', '/api/admin/cards/:id', async (c) => {
-    const k = db.prepare('SELECT * FROM cards WHERE id=?').get(c.params.id);
+    const k = await db.get('SELECT * FROM cards WHERE id=?', [c.params.id]);
     if (!k || !['active', 'frozen', 'cancelled'].includes(c.body.status)) throw new HttpError(400, 'Requisição inválida');
     await issuer.setStatus(k.issuer_ref, c.body.status); // bloqueio é feito no emissor primeiro
-    db.prepare('UPDATE cards SET status=? WHERE id=?').run(c.body.status, k.id); audit(db, c.user.id, 'admin.card_status', { id: k.id, status: c.body.status }, c.ip); return { ok: true };
+    await db.run('UPDATE cards SET status=? WHERE id=?', [c.body.status, k.id]); await audit(db, c.user.id, 'admin.card_status', { id: k.id, status: c.body.status }, c.ip); return { ok: true };
   });
   A('GET', '/api/admin/logs', list('SELECT a.id,a.action,a.details,a.ip,a.created_at,u.email FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 300'));
-  A('GET', '/api/admin/settings', () => ({ commission_percent: rate(), min_payout_cents: Number(get('min_payout_cents', config.minPayout)) }));
-  A('PUT', '/api/admin/settings', (c) => {
+  A('GET', '/api/admin/settings', async () => ({ commission_percent: await rate(), min_payout_cents: await minPayout() }));
+  A('PUT', '/api/admin/settings', async (c) => {
     const pc = Number(c.body.commission_percent), mp = Number(c.body.min_payout_cents);
     if (!(pc >= 0 && pc <= 50) || !Number.isInteger(mp) || mp < 0) throw new HttpError(400, 'Valores inválidos');
-    const s = db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
-    s.run('commission_percent', String(pc)); s.run('min_payout_cents', String(mp)); audit(db, c.user.id, 'admin.settings', c.body, c.ip); return { ok: true };
+    const sql = 'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value';
+    await db.run(sql, ['commission_percent', String(pc)]); await db.run(sql, ['min_payout_cents', String(mp)]);
+    await audit(db, c.user.id, 'admin.settings', c.body, c.ip); return { ok: true };
   });
 
   // ---------- HTTP ----------
@@ -293,11 +308,17 @@ export function createApp({ db, config }) {
     res.end(isObj ? JSON.stringify(body) : body);
   }
   async function readBody(req) {
-    const chunks = []; let n = 0;
-    for await (const ch of req) { n += ch.length; if (n > 1e5) throw new HttpError(413, 'Corpo muito grande'); chunks.push(ch); }
-    if (!n) return {};
-    try { const b = JSON.parse(Buffer.concat(chunks)); return b && typeof b === 'object' ? b : {}; } catch { throw new HttpError(400, 'JSON inválido'); }
+    let raw = req.body; // na Vercel o corpo já vem lido/parseado em req.body
+    if (raw === undefined || raw === null) {
+      const chunks = []; let n = 0;
+      for await (const ch of req) { n += ch.length; if (n > 1e5) throw new HttpError(413, 'Corpo muito grande'); chunks.push(ch); }
+      if (!n) return {};
+      raw = Buffer.concat(chunks);
+    }
+    if (Buffer.isBuffer(raw) || typeof raw === 'string') { if (!raw.length) return {}; try { raw = JSON.parse(raw); } catch { throw new HttpError(400, 'JSON inválido'); } }
+    return raw && typeof raw === 'object' ? raw : {};
   }
+  const PGERR = { 23505: [409, 'Registro duplicado'], '22P02': [400, 'Parâmetro inválido'], 22003: [400, 'Valor fora do limite'], 23514: [409, 'Operação não permitida'], 23503: [409, 'Referência inválida'] };
   return async function handler(req, res) {
     const url = new URL(req.url, 'http://x');
     try {
@@ -307,29 +328,32 @@ export function createApp({ db, config }) {
         if (!f.startsWith(PUB) || !existsSync(f) || !statSync(f).isFile()) f = join(PUB, 'index.html');
         return send(res, 200, readFileSync(f), { 'Content-Type': MIME[extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
       }
-      const ip = req.socket.remoteAddress;
-      const c = { req, url, ip, headers: {}, headers_in: req.headers, params: {}, body: {} };
+      const h = req.headers;
+      const ip = (config.trustProxy && (h['x-real-ip'] || String(h['x-forwarded-for'] || '').split(',')[0].trim())) || req.socket.remoteAddress;
+      const c = { req, url, ip, headers: {}, headers_in: h, params: {}, body: {} };
       const rt = routes.find((r) => r.m === req.method && r.re.test(url.pathname));
       if (!rt) throw new HttpError(404, 'Rota não encontrada');
       c.params = { ...url.pathname.match(rt.re).groups };
       if (req.method !== 'GET') {
-        const o = req.headers.origin; if (o && new URL(o).host !== req.headers.host) throw new HttpError(403, 'Origem não permitida');
-        if (!/application\/json/.test(req.headers['content-type'] || '') && Number(req.headers['content-length'] || 0) > 0) throw new HttpError(415, 'Use application/json');
+        const o = h.origin, host = (config.trustProxy && h['x-forwarded-host']) || h.host;
+        if (o && new URL(o).host !== host) throw new HttpError(403, 'Origem não permitida');
+        if (!/application\/json/.test(h['content-type'] || '') && Number(h['content-length'] || 0) > 0) throw new HttpError(415, 'Use application/json');
         c.body = await readBody(req);
       }
       if (rt.auth) {
-        c.sess = /(?:^|;\s*)rs_session=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
-        const row = c.sess && db.prepare('SELECT u.*,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?').get(sha(c.sess));
+        c.sess = /(?:^|;\s*)rs_session=([a-f0-9]+)/.exec(h.cookie || '')?.[1];
+        const row = c.sess && await db.get('SELECT u.*,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?', [sha(c.sess)]);
         if (!row || row.expires_at < Date.now()) throw new HttpError(401, 'Não autenticado');
         c.user = row;
         if (rt.auth === 'admin' && row.role !== 'admin') throw new HttpError(403, 'Acesso negado');
-        if (req.method !== 'GET' && row.status !== 'active' && !rt.path?.includes('logout') && !url.pathname.endsWith('/logout')) throw new HttpError(403, 'Conta bloqueada');
+        if (req.method !== 'GET' && row.status !== 'active' && !url.pathname.endsWith('/logout')) throw new HttpError(403, 'Conta bloqueada');
       }
       const out = await rt.h(c);
       send(res, 200, out ?? { ok: true }, c.headers);
     } catch (e) {
-      if (!(e instanceof HttpError)) console.error(e);
-      send(res, e.status || 500, { error: e instanceof HttpError ? e.message : 'Erro interno' });
+      const mapped = !(e instanceof HttpError) && PGERR[e.code];
+      if (!(e instanceof HttpError) && !mapped) console.error(e);
+      send(res, e.status || mapped?.[0] || 500, { error: e instanceof HttpError ? e.message : mapped?.[1] || 'Erro interno' });
     }
   };
 }
