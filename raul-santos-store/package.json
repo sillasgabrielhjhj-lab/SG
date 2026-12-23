@@ -1,0 +1,12 @@
+{
+  "name": "raul-santos-store",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Plataforma RAUL SANTOS STORE - unidades, pacotes MIX, afiliados, recarga Pix e cartões via emissor autorizado",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  }
+}

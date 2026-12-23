@@ -1,0 +1,134 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { openDb } from '../server/db.js';
+import { createApp } from '../server/app.js';
+import { loadConfig, bootstrapAdmin } from '../server/index.js';
+
+// Doubles de teste dos serviços externos (provedor Pix e emissor). Só existem aqui, nunca no produto.
+const payments = new Map(); let nextId = 1000, issued = 0;
+const listen = (h) => new Promise((r) => { const s = http.createServer(h); s.listen(0, () => r(s)); });
+const jsonBody = async (req) => { let b = ''; for await (const c of req) b += c; return b ? JSON.parse(b) : {}; };
+const ext = await listen(async (req, res) => {
+  const out = (o, st = 200) => { res.writeHead(st, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+  if (req.method === 'POST' && req.url === '/v1/payments') { const b = await jsonBody(req); const id = nextId++; payments.set(String(id), { id, status: 'pending', transaction_amount: b.transaction_amount, external_reference: b.external_reference });
+    return out({ ...payments.get(String(id)), date_of_expiration: null, point_of_interaction: { transaction_data: { qr_code: 'PIX-' + id, qr_code_base64: 'AAAA' } } }, 201); }
+  const m = req.url.match(/^\/v1\/payments\/(\d+)$/); if (m && payments.has(m[1])) return out(payments.get(m[1]));
+  if (req.method === 'POST' && req.url === '/cards') { issued++; return out({ id: 'card_' + issued, last4: '4242', brand: 'visa', exp_month: 12, exp_year: 2030 }, 201); }
+  if (req.method === 'PATCH' && req.url.startsWith('/cards/')) return out({ ok: true });
+  out({}, 404);
+});
+const base = `http://127.0.0.1:${ext.address().port}`;
+const SECRET = 'whsec';
+const cfg = { ...loadConfig({ ADMIN_EMAIL: 'admin@t.com', ADMIN_PASSWORD: 'senha-admin-123', MP_ACCESS_TOKEN: 'tok', MP_WEBHOOK_SECRET: SECRET, MP_API_BASE: base, CARD_ISSUER_URL: base, CARD_ISSUER_KEY: 'k', REGISTER_LIMIT_PER_HOUR: '1000' }) };
+const db = openDb(':memory:'); bootstrapAdmin(db, cfg);
+const srv = await listen(createApp({ db, config: cfg })); const API = `http://127.0.0.1:${srv.address().port}/api`;
+after(() => { srv.close(); ext.close(); });
+
+class Client {
+  cookie = '';
+  async call(method, path, body, headers = {}) {
+    const r = await fetch(API + path, { method, headers: { 'Content-Type': 'application/json', ...(this.cookie && { cookie: this.cookie }), ...headers }, body: body && JSON.stringify(body) });
+    const sc = r.headers.get('set-cookie'); if (sc) this.cookie = sc.split(';')[0];
+    return { status: r.status, data: await r.json() };
+  }
+}
+const pw = 'senha-longa-123';
+const mk = async (email, ref) => { const c = new Client(); const r = await c.call('POST', '/auth/register', { name: 'User ' + email, email, password: pw, ref }); assert.equal(r.status, 200); return c; };
+const admin = new Client(); const bal = async (c) => (await c.call('GET', '/me')).data.balance_cents;
+const webhook = (id, good = true) => fetch(`${API}/webhooks/mercadopago?data.id=${id}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-request-id': 'r1', 'x-signature': `ts=1,v1=${good ? crypto.createHmac('sha256', SECRET).update(`id:${id};request-id:r1;ts:1;`).digest('hex') : 'bad'}` }, body: '{}' });
+async function fund(c, cents) {
+  const d = (await c.call('POST', '/deposits', { amount_cents: cents }, { 'Idempotency-Key': crypto.randomUUID() })).data;
+  payments.get(d.provider_ref).status = 'approved'; assert.equal((await webhook(d.provider_ref)).status, 200); return d;
+}
+
+before(async () => {
+  assert.equal((await admin.call('POST', '/auth/login', { email: 'admin@t.com', password: 'senha-admin-123' })).status, 200);
+  await admin.call('POST', '/admin/products', { kind: 'unit', name: 'Unidade A', price_cents: 1000, stock: 5 });
+  await admin.call('POST', '/admin/products', { kind: 'mix', name: 'MIX 1', price_cents: 5000 });
+});
+
+test('auth: senha curta, e-mail duplicado, login errado, rotas protegidas', async () => {
+  const c = new Client();
+  assert.equal((await c.call('POST', '/auth/register', { name: 'A B', email: 'a@a.com', password: 'curta' })).status, 400);
+  await mk('dup@t.com'); assert.equal((await c.call('POST', '/auth/register', { name: 'A B', email: 'dup@t.com', password: pw })).status, 409);
+  assert.equal((await c.call('POST', '/auth/login', { email: 'dup@t.com', password: 'errada-errada' })).status, 401);
+  assert.equal((await c.call('GET', '/me')).status, 401);
+  const u = await mk('plain@t.com'); assert.equal((await u.call('GET', '/admin/users')).status, 403);
+});
+test('saldo começa em zero e compra sem saldo é recusada', async () => {
+  const u = await mk('zero@t.com'); assert.equal(await bal(u), 0);
+  assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 1 })).status, 402);
+});
+test('recarga: webhook inválido não credita; válido credita uma única vez (inclusive concorrente)', async () => {
+  const u = await mk('rec@t.com');
+  const d = (await u.call('POST', '/deposits', { amount_cents: 2500 }, { 'Idempotency-Key': 'same-key-123' })).data;
+  const d2 = (await u.call('POST', '/deposits', { amount_cents: 2500 }, { 'Idempotency-Key': 'same-key-123' })).data;
+  assert.equal(d.id, d2.id, 'mesma chave => mesmo depósito'); assert.equal(payments.size >= 1, true);
+  assert.equal((await webhook(d.provider_ref, false)).status, 401); assert.equal(await bal(u), 0);
+  assert.equal((await webhook(d.provider_ref)).status, 200); assert.equal(await bal(u), 0, 'pagamento ainda pendente no provedor');
+  payments.get(d.provider_ref).status = 'approved';
+  await Promise.all([1, 2, 3, 4, 5].map(() => webhook(d.provider_ref)));
+  assert.equal(await bal(u), 2500); assert.equal((await u.call('GET', '/deposits/' + d.id)).data.status, 'confirmed');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM ledger WHERE type='deposit' AND user_id=?").get(d.user_id).n, 1);
+});
+test('valor divergente do provedor vai para análise e não credita', async () => {
+  const u = await mk('div@t.com'); const d = (await u.call('POST', '/deposits', { amount_cents: 1000 }, { 'Idempotency-Key': 'k-div-12345' })).data;
+  Object.assign(payments.get(d.provider_ref), { status: 'approved', transaction_amount: 99 }); await webhook(d.provider_ref);
+  assert.equal(await bal(u), 0); assert.equal((await u.call('GET', '/deposits/' + d.id)).data.status, 'review');
+});
+test('IDOR: usuário não lê depósito de outro', async () => {
+  const a = await mk('ida@t.com'), b = await mk('idb@t.com'); const d = (await a.call('POST', '/deposits', { amount_cents: 1000 }, { 'Idempotency-Key': 'k-idor-1234' })).data;
+  assert.equal((await b.call('GET', '/deposits/' + d.id)).status, 404);
+});
+test('compra de unidade: debita, baixa estoque, registra histórico e dashboard real', async () => {
+  const u = await mk('buy@t.com'); await fund(u, 5000);
+  const o = (await u.call('POST', '/orders', { product_id: 1, qty: 2 })).data; assert.equal(o.total_cents, 2000);
+  assert.equal(await bal(u), 3000); assert.equal(db.prepare('SELECT stock FROM products WHERE id=1').get().stock, 3);
+  const d = (await u.call('GET', '/dashboard')).data; assert.equal(d.units_bought, 2); assert.equal(d.recent_purchases.length, 1);
+  assert.equal((await u.call('POST', '/orders', { product_id: 1, qty: 4 })).status, 409, 'estoque insuficiente');
+});
+test('MIX: pedido pendente, cancelamento estorna; admin conclui', async () => {
+  const u = await mk('mix@t.com'); await fund(u, 10000);
+  const o = (await u.call('POST', '/orders', { product_id: 2, qty: 1 })).data; assert.equal(o.status, 'pending'); assert.equal(await bal(u), 5000);
+  assert.equal((await u.call('POST', `/orders/${o.id}/cancel`)).status, 200); assert.equal(await bal(u), 10000);
+  const o2 = (await u.call('POST', '/orders', { product_id: 2, qty: 1 })).data;
+  assert.equal((await admin.call('PATCH', '/admin/orders/' + o2.id, { status: 'completed' })).status, 200);
+  assert.equal((await admin.call('PATCH', '/admin/orders/' + o2.id, { status: 'cancelled' })).status, 409);
+  assert.equal((await u.call('GET', '/dashboard')).data.mix_orders, 2);
+});
+test('afiliados: indicação, comissão, saque e pagamento', async () => {
+  const a = await mk('aff@t.com'); const code = (await a.call('POST', '/affiliate', { pix_key: 'aff@pix' })).data.code;
+  const r = await mk('ref@t.com', code); await fund(r, 20000);
+  await r.call('POST', '/orders', { product_id: 1, qty: 1 }); // 1000 => 100
+  const o = (await r.call('POST', '/orders', { product_id: 2, qty: 1 })).data; // pendente: sem comissão ainda
+  let af = (await a.call('GET', '/affiliate')).data; assert.equal(af.referrals.length, 1); assert.equal(af.available_cents, 100);
+  await admin.call('PATCH', '/admin/orders/' + o.id, { status: 'completed' });
+  af = (await a.call('GET', '/affiliate')).data; assert.equal(af.available_cents, 600);
+  assert.equal((await a.call('POST', '/affiliate/payouts')).status, 409, 'abaixo do mínimo');
+  await admin.call('PUT', '/admin/settings', { commission_percent: 10, min_payout_cents: 500 });
+  const p = (await a.call('POST', '/affiliate/payouts')).data; assert.equal(p.amount_cents, 600);
+  await admin.call('PATCH', '/admin/payouts/' + p.id, { status: 'paid' });
+  af = (await a.call('GET', '/affiliate')).data; assert.equal(af.payouts[0].status, 'paid'); assert.equal(af.available_cents, 0);
+});
+test('cartão: exige KYC; emite via emissor; guarda só final/validade; sem emissor => 503', async () => {
+  const u = await mk('card@t.com');
+  assert.equal((await u.call('POST', '/cards', {}, { 'Idempotency-Key': 'card-key-1234' })).status, 403);
+  const id = (await admin.call('GET', '/admin/users')).data.find((x) => x.email === 'card@t.com').id;
+  await admin.call('PATCH', '/admin/users/' + id, { kyc_status: 'approved' });
+  assert.equal((await u.call('POST', '/cards', {}, { 'Idempotency-Key': 'card-key-1234' })).status, 200);
+  const c = (await u.call('GET', '/cards')).data.cards[0]; assert.equal(c.last4, '4242'); assert.equal(Object.keys(c).some((k) => /pan|cvv|number/i.test(k)), false);
+  const off = createApp({ db, config: { ...cfg, issuer: { url: '', key: '' }, mp: { ...cfg.mp, token: '' } } }); const s2 = await listen(off);
+  const r = await fetch(`http://127.0.0.1:${s2.address().port}/api/deposits`, { method: 'POST', headers: { cookie: u.cookie, 'Content-Type': 'application/json' }, body: '{"amount_cents":1000}' });
+  assert.equal(r.status, 503); s2.close();
+});
+test('usuário bloqueado não opera; logs registram operações', async () => {
+  const u = await mk('blk@t.com'); const id = (await admin.call('GET', '/admin/users')).data.find((x) => x.email === 'blk@t.com').id;
+  await admin.call('PATCH', '/admin/users/' + id, { status: 'blocked' }); assert.equal((await u.call('GET', '/me')).status, 401);
+  const logs = (await admin.call('GET', '/admin/logs')).data.map((l) => l.action); for (const a of ['user.register', 'deposit.confirmed', 'order.created', 'card.issued']) assert.ok(logs.includes(a), a);
+});
+test('CSRF: origem diferente é rejeitada', async () => {
+  const r = await fetch(API + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'http://evil.com' }, body: '{}' });
+  assert.equal(r.status, 403);
+});

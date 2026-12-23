@@ -1,0 +1,162 @@
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const brl = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const dt = (s) => (s ? new Date(s.replace(' ', 'T') + 'Z').toLocaleString('pt-BR') : '—');
+const ST = { pending: 'Pendente', processing: 'Em andamento', completed: 'Concluído', cancelled: 'Cancelado', confirmed: 'Confirmado', failed: 'Falhou', review: 'Em análise', active: 'Ativa', blocked: 'Bloqueada', requested: 'Solicitado', paid: 'Pago', rejected: 'Rejeitado', available: 'Disponível', approved: 'Aprovado', none: 'Não verificado', frozen: 'Congelado' };
+const tag = (s) => `<span class="tag ${esc(s)}">${esc(ST[s] || s)}</span>`;
+let me = null;
+
+async function api(path, { method = 'GET', body, headers = {} } = {}) {
+  const r = await fetch('/api' + path, { method, headers: { ...(body && { 'Content-Type': 'application/json' }), ...headers }, body: body && JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { if (r.status === 401 && me) { me = null; boot(); } throw new Error(d.error || 'Erro'); }
+  return d;
+}
+function toast(m, err) { const d = document.createElement('div'); if (err) d.className = 'err'; d.textContent = m; $('#toast').append(d); setTimeout(() => d.remove(), 4500); }
+const act = (fn) => async (e) => { e.preventDefault?.(); try { await fn(e); } catch (x) { toast(x.message, true); } };
+const table = (cols, rows) => rows.length ? `<div class="tw"><table><thead><tr>${cols.map((c) => `<th>${c[0]}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td>${c[1](r)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<div class="empty">Nenhum registro ainda.</div>';
+const form = (e) => Object.fromEntries(new FormData(e.target));
+
+const PAGES = { painel: ['Painel', painel], unidade: ['Unidade', () => shop('unit')], mix: ['Pacotes MIX', () => shop('mix')], afiliados: ['Afiliados', afiliados], recarga: ['Recarga', recarga], perfil: ['Perfil', perfil] };
+async function boot() {
+  try { me = await api('/me'); } catch { me = null; }
+  if (!me) return authView();
+  route();
+}
+addEventListener('hashchange', () => me && route());
+async function route() {
+  const key = location.hash.slice(2) || 'painel';
+  const pages = { ...PAGES, ...(me.role === 'admin' && { admin: ['Admin', admin] }) };
+  const [, fn] = pages[key] || pages.painel; const cur = pages[key] ? key : 'painel';
+  $('#app').innerHTML = `<nav><div class="brand"><b>RAUL SANTOS</b> STORE</div><div class="links">${Object.entries(pages).map(([k, [n]]) => `<a href="#/${k}" class="${k === cur ? 'on' : ''}">${n}</a>`).join('')}</div><button class="btn ghost sm" id="out">Sair</button></nav><main id="main"><div class="empty">Carregando…</div></main>`;
+  $('#out').onclick = act(async () => { await api('/auth/logout', { method: 'POST' }); me = null; boot(); });
+  try { $('#main').innerHTML = await fn(); bind(cur); } catch (e) { $('#main').innerHTML = `<div class="notice">${esc(e.message)}</div>`; }
+}
+
+function authView() {
+  const ref = new URLSearchParams(location.search).get('ref') || localStorage.getItem('ref') || '';
+  if (ref) localStorage.setItem('ref', ref);
+  let reg = false;
+  const draw = () => {
+    $('#app').innerHTML = `<div class="auth card"><div class="brand" style="font-size:1.4rem;margin-bottom:1rem"><b>RAUL SANTOS</b> STORE</div><form id="f">
+      ${reg ? '<label>Nome</label><input name="name" required minlength="2">' : ''}<label>E-mail</label><input name="email" type="email" required autocomplete="email">
+      <label>Senha${reg ? ' (mín. 10 caracteres)' : ''}</label><input name="password" type="password" required minlength="${reg ? 10 : 1}" autocomplete="${reg ? 'new' : 'current'}-password">
+      ${reg && ref ? `<p class="mut">Indicação: <code>${esc(ref)}</code></p>` : ''}<p><button class="btn" style="width:100%">${reg ? 'Criar conta' : 'Entrar'}</button></p></form>
+      <a href="#" id="sw">${reg ? 'Já tenho conta' : 'Criar uma conta'}</a></div>`;
+    $('#sw').onclick = (e) => { e.preventDefault(); reg = !reg; draw(); };
+    $('#f').onsubmit = act(async (e) => { await api(reg ? '/auth/register' : '/auth/login', { method: 'POST', body: { ...form(e), ref } }); location.hash = '#/painel'; boot(); });
+  }; draw();
+}
+
+async function painel() {
+  const d = await api('/dashboard');
+  const cols = [['Item', (r) => esc(r.product_name)], ['Qtd', (r) => r.qty], ['Valor', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)]];
+  return `<div class="hero"><div><h1>Olá, ${esc(me.name.split(' ')[0])} 👋</h1><p class="mut" style="margin:0">Bem-vindo à RAUL SANTOS STORE. Compre unidades e pacotes MIX com o saldo da sua conta.</p></div><a class="btn" href="#/unidade">Comprar agora</a></div>
+  <div class="grid g4"><div class="card kpi"><small>Saldo atual</small><div class="v or">${brl(d.balance_cents)}</div></div><div class="card kpi"><small>Unidades compradas</small><div class="v">${d.units_bought}</div></div>
+  <div class="card kpi"><small>Pedidos MIX</small><div class="v ye">${d.mix_orders}</div></div><div class="card kpi"><small>Status da conta</small><div class="v">${tag(d.status)}</div><small>Verificação: ${esc(ST[d.kyc_status])}</small></div></div>
+  <div class="grid g2" style="margin-top:1rem"><div class="card"><h3>Compras recentes</h3>${table(cols, d.recent_purchases)}</div><div class="card"><h3>Pedidos MIX</h3>${table(cols, d.recent_mix)}</div></div>`;
+}
+
+async function shop(kind) {
+  const [ps, os] = await Promise.all([api('/products?kind=' + kind), api('/orders?kind=' + kind)]);
+  const cards = ps.length ? ps.map((p) => `<div class="card"><h3>${esc(p.name)}</h3><p class="mut">${esc(p.description)}</p>${p.details ? `<details><summary>Detalhes</summary><p class="mut" style="white-space:pre-wrap">${esc(p.details)}</p></details>` : ''}
+    <p><span class="price">${brl(p.price_cents)}</span> · ${p.available ? (p.stock === null ? 'Disponível' : `${p.stock} em estoque`) : '<span class="tag failed">Indisponível</span>'}</p>
+    <div class="row"><input type="number" min="1" max="100" value="1" style="width:80px" data-q="${p.id}"><button class="btn" data-buy="${p.id}" ${p.available ? '' : 'disabled'}>Comprar</button></div></div>`).join('') : '<div class="card empty">Nenhum item cadastrado pelo administrador ainda.</div>';
+  return `<h2>${kind === 'unit' ? 'Unidades autorizadas' : 'Pacotes MIX'}</h2><p class="mut">Saldo: <b>${brl(me.balance_cents)}</b></p><div class="grid g3">${cards}</div>
+  <div class="card" style="margin-top:1rem"><h3>${kind === 'unit' ? 'Histórico de aquisição' : 'Meus pedidos MIX'}</h3>${table([['#', (r) => r.id], ['Item', (r) => esc(r.product_name)], ['Qtd', (r) => r.qty], ['Total', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)],
+    ...(kind === 'mix' ? [['', (r) => (r.status === 'pending' ? `<button class="btn ghost sm" data-cancel="${r.id}">Cancelar</button>` : '')]] : [])], os)}</div>`;
+}
+
+async function afiliados() {
+  const a = await api('/affiliate');
+  if (!a.enrolled) return `<div class="card" style="max-width:520px"><h2>Programa de afiliados</h2><p class="mut">Ganhe ${a.commission_percent}% de comissão sobre compras concluídas dos usuários que você indicar.</p><form id="enroll"><label>Chave Pix para recebimento</label><input name="pix_key" required><p><button class="btn">Tornar-me afiliado</button></p></form></div>`;
+  const link = `${location.origin}/?ref=${a.code}`;
+  return `<div class="grid g4"><div class="card kpi"><small>Indicações</small><div class="v">${a.referrals.length}</div></div><div class="card kpi"><small>Comissão disponível</small><div class="v or">${brl(a.available_cents)}</div></div><div class="card kpi"><small>Taxa</small><div class="v ye">${a.commission_percent}%</div></div></div>
+  <div class="card" style="margin:1rem 0"><h3>Seu link individual</h3><div class="row"><code>${esc(link)}</code><button class="btn sm" id="copy" data-l="${esc(link)}">Copiar</button></div>
+  <p><button class="btn" id="payout" ${a.available_cents >= a.min_payout_cents ? '' : 'disabled'}>Solicitar saque (mín. ${brl(a.min_payout_cents)})</button> <span class="mut">Pix: ${esc(a.pix_key)}</span></p></div>
+  <div class="grid g2"><div class="card"><h3>Indicações</h3>${table([['Usuário', (r) => esc(r.name)], ['Data', (r) => dt(r.created_at)]], a.referrals)}</div>
+  <div class="card"><h3>Comissões</h3>${table([['Pedido', (r) => '#' + r.order_id], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)]], a.commissions)}</div></div>
+  <div class="card" style="margin-top:1rem"><h3>Histórico de pagamentos</h3>${table([['#', (r) => r.id], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Solicitado', (r) => dt(r.created_at)], ['Pago em', (r) => dt(r.processed_at)]], a.payouts)}</div>`;
+}
+
+async function recarga() {
+  const ds = await api('/deposits');
+  return `<div class="grid g2"><div class="card"><h2>Recarga via Pix</h2>${me.payments_enabled ? '' : '<div class="notice">Provedor de pagamentos ainda não configurado. Recargas indisponíveis até o administrador configurar as credenciais.</div>'}
+  <p class="mut">Saldo atual: <b>${brl(me.balance_cents)}</b>. O saldo só é creditado após a confirmação do pagamento pelo provedor.</p>
+  <form id="dep"><label>Valor (R$)</label><input name="v" type="number" min="5" max="5000" step="0.01" required><p><button class="btn" ${me.payments_enabled ? '' : 'disabled'}>Gerar Pix</button></p></form></div>
+  <div class="card"><h3>Histórico de depósitos</h3>${table([['#', (r) => r.id], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Criado', (r) => dt(r.created_at)], ['Confirmado', (r) => dt(r.confirmed_at)]], ds)}</div></div>`;
+}
+
+async function perfil() {
+  const c = await api('/cards');
+  return `<div class="grid g2"><div class="card"><h2>Perfil</h2><p class="mut">${esc(me.email)} · Conta ${tag(me.status)} · Verificação ${tag(me.kyc_status)} · desde ${dt(me.created_at)}</p>
+  <form id="prof"><label>Nome</label><input name="name" value="${esc(me.name)}" required><p><button class="btn">Salvar</button></p></form>
+  ${['none', 'rejected'].includes(me.kyc_status) ? '<button class="btn ghost" id="kyc">Solicitar verificação de identidade</button>' : ''}</div>
+  <div class="card"><h3>Alterar senha</h3><form id="pw"><label>Senha atual</label><input name="current" type="password" required><label>Nova senha (mín. 10)</label><input name="password" type="password" minlength="10" required><p><button class="btn">Alterar</button></p></form></div></div>
+  <div class="card" style="margin-top:1rem"><h3>Cartões virtuais</h3>${c.enabled ? '' : '<div class="notice">Emissor de cartões não configurado. A emissão só ocorre via API de instituição emissora autorizada.</div>'}
+  <p class="mut">Emissão exige conta ativa e verificação aprovada. Por segurança, só exibimos bandeira, final e validade.</p>
+  ${table([['Bandeira', (r) => esc(r.brand || '—')], ['Final', (r) => '•••• ' + esc(r.last4)], ['Validade', (r) => (r.exp_month ? `${String(r.exp_month).padStart(2, '0')}/${r.exp_year}` : '—')], ['Status', (r) => tag(r.status)]], c.cards)}
+  <p><button class="btn" id="newcard" ${c.enabled ? '' : 'disabled'}>Solicitar cartão virtual</button></p></div>`;
+}
+
+async function admin() {
+  const t = sessionStorage.getItem('at') || 'summary';
+  const tabs = ['summary', 'users', 'products', 'orders', 'deposits', 'payouts', 'cards', 'logs', 'settings'];
+  const N = { summary: 'Resumo', users: 'Usuários', products: 'Produtos', orders: 'Pedidos', deposits: 'Depósitos', payouts: 'Saques', cards: 'Cartões', logs: 'Logs', settings: 'Config' };
+  const d = await api('/admin/' + t); let body = '';
+  if (t === 'summary') body = `<div class="grid g4">${[['Usuários', d.users], ['Saldos em conta', brl(d.balances)], ['Depósitos confirmados', brl(d.deposits)], ['Vendas', brl(d.sales)], ['MIX em aberto', d.open_mix], ['Saques pendentes', d.open_payouts], ['KYC pendentes', d.kyc_pending]].map(([k, v]) => `<div class="card kpi"><small>${k}</small><div class="v">${v}</div></div>`).join('')}</div>`;
+  if (t === 'users') body = table([['#', (r) => r.id], ['Nome', (r) => esc(r.name)], ['E-mail', (r) => esc(r.email)], ['Saldo', (r) => brl(r.balance_cents)], ['Conta', (r) => tag(r.status)], ['KYC', (r) => tag(r.kyc_status)],
+    ['', (r) => `<button class="btn ghost sm" data-u="${r.id}" data-b='{"status":"${r.status === 'active' ? 'blocked' : 'active'}"}'>${r.status === 'active' ? 'Bloquear' : 'Ativar'}</button> <button class="btn ghost sm" data-u="${r.id}" data-b='{"kyc_status":"approved"}'>Aprovar KYC</button> <button class="btn ghost sm" data-u="${r.id}" data-b='{"kyc_status":"rejected"}'>Rejeitar</button>`]], d);
+  if (t === 'products') body = `<form id="np" class="card grid g3"><div><label>Tipo</label><select name="kind"><option value="unit">Unidade</option><option value="mix">Pacote MIX</option></select></div><div><label>Nome</label><input name="name" required></div><div><label>Preço (R$)</label><input name="price" type="number" step="0.01" min="0.01" required></div>
+    <div><label>Estoque (vazio = ilimitado)</label><input name="stock" type="number" min="0"></div><div><label>Descrição</label><input name="description"></div><div><label>Detalhes</label><input name="details"></div><div><br><button class="btn">Cadastrar</button></div></form><br>` +
+    table([['#', (r) => r.id], ['Tipo', (r) => r.kind], ['Nome', (r) => esc(r.name)], ['Preço', (r) => brl(r.price_cents)], ['Estoque', (r) => r.stock ?? '∞'], ['Ativo', (r) => tag(r.active ? 'active' : 'blocked')],
+      ['', (r) => `<button class="btn ghost sm" data-p='${esc(JSON.stringify({ ...r, active: !r.active }))}'>${r.active ? 'Desativar' : 'Ativar'}</button>`]], d);
+  if (t === 'orders') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Item', (r) => esc(r.product_name) + ' ×' + r.qty], ['Total', (r) => brl(r.total_cents)], ['Status', (r) => tag(r.status)], ['Data', (r) => dt(r.created_at)],
+    ['', (r) => (['pending', 'processing'].includes(r.status) ? `${r.status === 'pending' ? `<button class="btn ghost sm" data-o="${r.id}" data-s="processing">Iniciar</button> ` : ''}<button class="btn sm" data-o="${r.id}" data-s="completed">Concluir</button> <button class="btn ghost sm" data-o="${r.id}" data-s="cancelled">Cancelar</button>` : '')]], d);
+  if (t === 'deposits') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Status', (r) => tag(r.status)], ['Ref. provedor', (r) => esc(r.provider_ref || '—')], ['Data', (r) => dt(r.created_at)]], d);
+  if (t === 'payouts') body = table([['#', (r) => r.id], ['Afiliado', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Pix', (r) => esc(r.pix_key)], ['Status', (r) => tag(r.status)],
+    ['', (r) => (r.status === 'requested' ? `<button class="btn sm" data-pay="${r.id}" data-s="paid">Marcar pago</button> <button class="btn ghost sm" data-pay="${r.id}" data-s="rejected">Rejeitar</button>` : dt(r.processed_at))]], d);
+  if (t === 'cards') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Cartão', (r) => esc(r.brand || '') + ' •••• ' + esc(r.last4)], ['Status', (r) => tag(r.status)],
+    ['', (r) => `<button class="btn ghost sm" data-c="${r.id}" data-s="${r.status === 'frozen' ? 'active' : 'frozen'}">${r.status === 'frozen' ? 'Descongelar' : 'Congelar'}</button>`]], d);
+  if (t === 'logs') body = table([['Data', (r) => dt(r.created_at)], ['Usuário', (r) => esc(r.email || '—')], ['Ação', (r) => esc(r.action)], ['Detalhes', (r) => `<code>${esc(r.details || '')}</code>`], ['IP', (r) => esc(r.ip || '')]], d);
+  if (t === 'settings') body = `<form id="set" class="card" style="max-width:420px"><label>Comissão de afiliados (%)</label><input name="commission_percent" type="number" step="0.5" min="0" max="50" value="${d.commission_percent}"><label>Saque mínimo (centavos)</label><input name="min_payout_cents" type="number" min="0" value="${d.min_payout_cents}"><p><button class="btn">Salvar</button></p></form>`;
+  return `<div class="tabs">${tabs.map((k) => `<button class="btn ${k === t ? '' : 'ghost'} sm" data-t="${k}">${N[k]}</button>`).join('')}</div>${body}`;
+}
+
+function bind(page) {
+  const on = (sel, ev, fn) => document.querySelectorAll(sel).forEach((el) => (el[ev] = act(() => fn(el))));
+  const reload = () => route();
+  on('[data-buy]', 'onclick', async (el) => { const o = await api('/orders', { method: 'POST', body: { product_id: +el.dataset.buy, qty: +$(`[data-q="${el.dataset.buy}"]`).value } }); me = await api('/me'); toast(`Pedido #${o.id} realizado`); reload(); });
+  on('[data-cancel]', 'onclick', async (el) => { await api(`/orders/${el.dataset.cancel}/cancel`, { method: 'POST' }); me = await api('/me'); toast('Pedido cancelado e valor estornado'); reload(); });
+  on('[data-t]', 'onclick', (el) => { sessionStorage.setItem('at', el.dataset.t); reload(); });
+  on('[data-u]', 'onclick', async (el) => { await api('/admin/users/' + el.dataset.u, { method: 'PATCH', body: JSON.parse(el.dataset.b) }); reload(); });
+  on('[data-o]', 'onclick', async (el) => { await api('/admin/orders/' + el.dataset.o, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
+  on('[data-pay]', 'onclick', async (el) => { await api('/admin/payouts/' + el.dataset.pay, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
+  on('[data-c]', 'onclick', async (el) => { await api('/admin/cards/' + el.dataset.c, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
+  on('[data-p]', 'onclick', async (el) => { const p = JSON.parse(el.dataset.p); await api('/admin/products/' + p.id, { method: 'PUT', body: p }); reload(); });
+  const sub = (id, fn) => { const f = $(id); if (f) f.onsubmit = act(fn); };
+  sub('#np', async (e) => { const v = form(e); await api('/admin/products', { method: 'POST', body: { kind: v.kind, name: v.name, description: v.description, details: v.details, price_cents: Math.round(v.price * 100), stock: v.stock === '' ? null : +v.stock } }); toast('Produto cadastrado'); reload(); });
+  sub('#set', async (e) => { const v = form(e); await api('/admin/settings', { method: 'PUT', body: { commission_percent: +v.commission_percent, min_payout_cents: +v.min_payout_cents } }); toast('Salvo'); });
+  sub('#enroll', async (e) => { await api('/affiliate', { method: 'POST', body: form(e) }); reload(); });
+  sub('#prof', async (e) => { await api('/me', { method: 'PATCH', body: form(e) }); me = await api('/me'); toast('Perfil atualizado'); });
+  sub('#pw', async (e) => { await api('/me/password', { method: 'POST', body: form(e) }); e.target.reset(); toast('Senha alterada'); });
+  sub('#dep', async (e) => { const d = await api('/deposits', { method: 'POST', body: { amount_cents: Math.round(form(e).v * 100) }, headers: { 'Idempotency-Key': crypto.randomUUID() } }); pixModal(d); });
+  const b = (id, fn) => { const el = $(id); if (el) el.onclick = act(fn); };
+  b('#copy', async (e) => { await navigator.clipboard.writeText(e.target.dataset.l); toast('Link copiado'); });
+  b('#payout', async () => { await api('/affiliate/payouts', { method: 'POST' }); toast('Saque solicitado'); reload(); });
+  b('#kyc', async () => { await api('/me/kyc', { method: 'POST' }); me = await api('/me'); reload(); });
+  b('#newcard', async () => { await api('/cards', { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }); toast('Cartão emitido'); reload(); });
+}
+
+function pixModal(d) {
+  const m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card"><h3>Pague com Pix · ${brl(d.amount_cents)}</h3>${d.qr_code_base64 ? `<img alt="QR Code Pix" style="width:220px;background:#fff;padding:8px;border-radius:10px" src="data:image/png;base64,${esc(d.qr_code_base64)}">` : ''}
+  <p class="mut">Pix copia e cola:</p><code>${esc(d.qr_code || '')}</code><p id="ps" class="mut">Aguardando confirmação do pagamento…</p><button class="btn ghost" id="x">Fechar</button></div>`;
+  document.body.append(m);
+  const stop = () => { clearInterval(iv); m.remove(); route(); };
+  const iv = setInterval(async () => {
+    try { const s = await api('/deposits/' + d.id); if (s.status !== 'pending') { me = await api('/me'); toast(s.status === 'confirmed' ? 'Pagamento confirmado! Saldo atualizado.' : 'Pagamento não concluído', s.status !== 'confirmed'); stop(); } } catch {}
+  }, 4000);
+  $('#x', m).onclick = stop;
+}
+boot();
