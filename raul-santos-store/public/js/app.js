@@ -110,12 +110,12 @@ async function afiliados() {
 
 async function recarga() {
   const ds = await api('/deposits');
-  return `<div class="grid g2"><div class="card"><h2>Recarga via Pix</h2>${me.payments_enabled ? '' : '<div class="notice">Provedor de pagamentos ainda não configurado. Recargas indisponíveis até o administrador configurar as credenciais.</div>'}
-  <p class="mut">Saldo atual: <b id="bal">${brl(me.balance_cents)}</b>. O saldo só é creditado após a confirmação do pagamento pelo provedor.</p>
+  return `<div class="grid g2"><div class="card"><h2>Recarga via Pix</h2>${me.payments_enabled ? '' : '<div class="notice">Recarga via Pix ainda não configurada. Fica disponível quando o administrador cadastrar a chave Pix de recebimento.</div>'}
+  <p class="mut">Saldo atual: <b id="bal">${brl(me.balance_cents)}</b>. ${me.pix_mode === 'manual' ? 'O saldo é creditado depois que o administrador conferir o recebimento do seu Pix.' : 'O saldo só é creditado após a confirmação do pagamento pelo provedor.'}</p>
   <form id="dep"><label>Quanto deseja adicionar? (R$ 5,00 a R$ 5.000,00)</label><input name="v" type="number" min="5" max="5000" step="0.01" required placeholder="0,00">
   <p class="tags">${[10, 25, 50, 100, 200].map((v) => `<button type="button" class="btn ghost sm" data-q="${v}">R$ ${v}</button>`).join('')}</p><p><button class="btn" ${me.payments_enabled ? '' : 'disabled'}>Gerar QR Code Pix</button></p></form></div>
   <div class="card"><h3>Histórico de recargas</h3>${table([['Pedido', (r) => `<span style="white-space:nowrap">${rid(r.id)}</span>`], ['ID da transação', (r) => esc(r.provider_ref || '—')], ['Valor', (r) => brl(r.amount_cents)], ['Método', () => 'Pix'], ['Status', (r) => dtag(r.status)], ['Data', (r) => dt(r.created_at)],
-    ['', (r) => (r.status === 'pending' ? `<button class="btn ghost sm" data-pix="${r.id}">Ver Pix</button>` : '')]], ds)}</div></div>`;
+    ['', (r) => (r.status === 'pending' || (r.status === 'review' && r.provider === 'pix_direto') ? `<button class="btn ghost sm" data-pix="${r.id}">Ver Pix</button>` : '')]], ds)}</div></div>`;
 }
 
 async function perfil() {
@@ -150,7 +150,9 @@ async function admin() {
   if (t === 'deposits') {
     const s = await api('/admin/deposit-stats');
     body = `<div class="grid g4">${[['Total recebido', brl(s.received)], ['Recargas aprovadas', s.approved], ['Recargas pendentes', `${s.pending} · ${brl(s.pending_cents)}`], ['Recargas canceladas', s.cancelled], ['Em análise', s.review]].map(([k, v]) => `<div class="card kpi"><small>${k}</small><div class="v">${v}</div></div>`).join('')}</div>`
-      + table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Método', (r) => 'Pix · ' + (r.provider === 'mercadopago' ? 'Mercado Pago' : esc(r.provider))], ['Status', (r) => dtag(r.status)], ['ID da transação', (r) => esc(r.provider_ref || '—')], ['Criada', (r) => dt(r.created_at)], ['Aprovada', (r) => dt(r.confirmed_at)]], d);
+      + (d.some((r) => r.provider === 'pix_direto' && ['pending', 'review'].includes(r.status)) ? '<div class="notice">Pix direto: antes de confirmar, abra o app do seu banco e confira se o Pix chegou (valor e ID da transação). Só então clique em Confirmar recebimento.</div>' : '')
+      + table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Valor', (r) => brl(r.amount_cents)], ['Método', (r) => 'Pix · ' + (r.provider === 'mercadopago' ? 'Mercado Pago' : r.provider === 'pix_direto' ? 'Chave própria' : esc(r.provider))], ['Status', (r) => dtag(r.status)], ['ID da transação', (r) => esc(r.provider_ref || '—')], ['Criada', (r) => dt(r.created_at)], ['Aprovada', (r) => dt(r.confirmed_at)],
+        ['', (r) => (r.provider === 'pix_direto' && ['pending', 'review'].includes(r.status) ? `<button class="btn sm" data-dep="${r.id}" data-s="confirmed">Confirmar recebimento</button> <button class="btn danger sm" data-dep="${r.id}" data-s="failed">Recusar</button>` : '')]], d);
   }
   if (t === 'manage') { // GERENCIAR PEDIDOS: lista com filtros; "Abrir" mostra a compra, o cliente e o campo de entrega
     const f = sessionStorage.getItem('of') || 'pending', oo = sessionStorage.getItem('oo');
@@ -167,7 +169,7 @@ async function admin() {
   if (t === 'cards') body = table([['#', (r) => r.id], ['Usuário', (r) => esc(r.email)], ['Cartão', (r) => esc(r.brand || '') + ' •••• ' + esc(r.last4)], ['Status', (r) => tag(r.status)],
     ['', (r) => `<button class="btn ghost sm" data-c="${r.id}" data-s="${r.status === 'frozen' ? 'active' : 'frozen'}">${r.status === 'frozen' ? 'Descongelar' : 'Congelar'}</button>`]], d);
   if (t === 'logs') body = table([['Data', (r) => dt(r.created_at)], ['Usuário', (r) => esc(r.email || '—')], ['Ação', (r) => esc(r.action)], ['Detalhes', (r) => `<code>${esc(r.details || '')}</code>`], ['IP', (r) => esc(r.ip || '')]], d);
-  if (t === 'settings') body = `<form id="set" class="card" style="max-width:420px"><label>Comissão de afiliados (%)</label><input name="commission_percent" type="number" step="0.5" min="0" max="50" value="${d.commission_percent}"><label>Saque mínimo (centavos)</label><input name="min_payout_cents" type="number" min="0" value="${d.min_payout_cents}"><p><button class="btn">Salvar</button></p></form>`;
+  if (t === 'settings') body = `<form id="set" class="card" style="max-width:420px"><label>Comissão de afiliados (%)</label><input name="commission_percent" type="number" step="0.5" min="0" max="50" value="${d.commission_percent}"><label>Saque mínimo (centavos)</label><input name="min_payout_cents" type="number" min="0" value="${d.min_payout_cents}"><h3 style="margin-top:1rem">Recebimento Pix (sua chave)</h3><label>Chave Pix</label><input name="pix_key" value="${esc(d.pix_key)}" placeholder="aleatória, e-mail, +55…, CPF ou CNPJ" autocomplete="off"><label>Nome do recebedor (até 25 letras)</label><input name="pix_name" maxlength="25" value="${esc(d.pix_name)}"><label>Cidade (até 15 letras)</label><input name="pix_city" maxlength="15" value="${esc(d.pix_city)}"><p class="mut">Os clientes pagam direto nessa chave. Faça um teste de R$ 5,00 e confira no app do banco o nome do recebedor. Chave vazia desliga a recarga.</p><p><button class="btn">Salvar</button></p></form>`;
   return `<div class="tabs">${tabs.map((k) => `<button class="btn ${k === t ? '' : 'ghost'} sm" data-t="${k}">${N[k]}</button>`).join('')}</div>${body}`;
 }
 
@@ -199,6 +201,11 @@ function bind(page) {
     await api('/admin/orders/' + el.dataset.ord, { method: 'PATCH', body: { status: s, note: s === 'completed' ? $('#dl').value : s === 'cancelled' ? $('#cr').value : '' } });
     toast({ completed: 'Entrega confirmada. O cliente foi notificado.', cancelled: 'Pedido cancelado e valor reembolsado.', processing: 'Pedido em processamento.' }[s]); reload();
   });
+  on('[data-dep]', 'onclick', async (el) => { // Pix direto: confirmar (credita uma vez) ou recusar
+    const ok = el.dataset.s === 'confirmed';
+    if (!confirm(ok ? 'Confirmar que este Pix já está na sua conta? O valor será creditado ao cliente.' : 'Recusar esta recarga?')) return;
+    await api('/admin/deposits/' + el.dataset.dep, { method: 'PATCH', body: { status: el.dataset.s } }); toast(ok ? 'Recarga confirmada e creditada' : 'Recarga recusada'); reload();
+  });
   on('[data-pay]', 'onclick', async (el) => { await api('/admin/payouts/' + el.dataset.pay, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
   on('[data-c]', 'onclick', async (el) => { await api('/admin/cards/' + el.dataset.c, { method: 'PATCH', body: { status: el.dataset.s } }); reload(); });
   on('[data-p]', 'onclick', async (el) => { const p = JSON.parse(el.dataset.p); await api('/admin/products/' + p.id, { method: 'PUT', body: p }); reload(); });
@@ -221,7 +228,7 @@ function bind(page) {
       brand: f.brand.value, category: f.category.value, card_type: f.card_type.value, issuer_product: f.issuer_product.value };
     await api('/admin/products' + (id ? '/' + id : ''), { method: id ? 'PUT' : 'POST', body }); toast(id ? 'Produto atualizado' : 'Produto cadastrado'); reload();
   });
-  sub('#set', async (e) => { const v = form(e); await api('/admin/settings', { method: 'PUT', body: { commission_percent: +v.commission_percent, min_payout_cents: +v.min_payout_cents } }); toast('Salvo'); });
+  sub('#set', async (e) => { const v = form(e); await api('/admin/settings', { method: 'PUT', body: { commission_percent: +v.commission_percent, min_payout_cents: +v.min_payout_cents, pix_key: v.pix_key, pix_name: v.pix_name, pix_city: v.pix_city } }); toast('Salvo'); });
   sub('#enroll', async (e) => { await api('/affiliate', { method: 'POST', body: form(e) }); reload(); });
   sub('#prof', async (e) => { await api('/me', { method: 'PATCH', body: form(e) }); me = await api('/me'); toast('Perfil atualizado'); });
   sub('#pw', async (e) => { await api('/me/password', { method: 'POST', body: form(e) }); e.target.reset(); toast('Senha alterada'); });
@@ -285,22 +292,33 @@ async function notif() { // avisos automáticos (entrega, processamento, cancela
   } catch {}
 }
 
+async function qrInto(el, code) { // QR gerado no navegador a partir do código Pix copia e cola
+  try { const { default: qr } = await import('/js/qrcode.js'); const q = qr(0, 'M'); q.addData(code); q.make(); el.innerHTML = q.createSvgTag({ cellSize: 4, margin: 8, scalable: true }); }
+  catch { el.textContent = 'Use o Pix copia e cola abaixo.'; }
+}
 function pixModal(d) {
-  const m = document.createElement('div'); m.className = 'modal';
-  m.innerHTML = `<div class="card pix"><div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem"><h3>Pague com Pix · ${brl(d.amount_cents)}</h3><button class="btn ghost sm" id="x">Fechar</button></div><p class="mut">Pedido <b>${rid(d.id)}</b></p><div id="pst" class="stbar wait">AGUARDANDO PAGAMENTO</div>
-  <div id="pb">${d.qr_code_base64 ? `<img alt="QR Code Pix" src="data:image/png;base64,${esc(d.qr_code_base64)}">` : ''}<p class="mut">Pix copia e cola:</p><code id="pc">${esc(d.qr_code || '')}</code>
-  <p><button class="btn" id="cp">COPIAR CÓDIGO PIX</button></p><p class="mut">O saldo é liberado automaticamente quando o provedor confirmar o pagamento.</p></div></div>`;
+  const man = d.provider === 'pix_direto', rv = d.status === 'review', m = document.createElement('div'); m.className = 'modal';
+  m.innerHTML = `<div class="card pix"><div style="display:flex;justify-content:space-between;align-items:center;gap:.6rem"><h3>Pague com Pix · ${brl(d.amount_cents)}</h3><button class="btn ghost sm" id="x">Fechar</button></div><p class="mut">Pedido <b>${rid(d.id)}</b></p><div id="pst" class="stbar wait">${man && rv ? 'EM ANÁLISE' : 'AGUARDANDO PAGAMENTO'}</div>
+  <div id="pb">${d.qr_code_base64 ? `<img alt="QR Code Pix" src="data:image/png;base64,${esc(d.qr_code_base64)}">` : man ? '<div class="qr" id="qr" role="img" aria-label="QR Code Pix"></div>' : ''}<p class="mut">Pix copia e cola:</p><code id="pc">${esc(d.qr_code || '')}</code>
+  <p><button class="btn" id="cp">COPIAR CÓDIGO PIX</button></p>${man ? `<div id="pf"${rv ? ' hidden' : ''}><p class="mut">Depois de pagar, copie o <b>ID da transação</b> do comprovante (32 caracteres, começa com E) e cole aqui:</p><input id="e2e" maxlength="40" autocomplete="off" placeholder="E0000000020261223…"><p><button class="btn" id="sp">JÁ PAGUEI — ENVIAR CÓDIGO</button></p></div><p class="mut" id="pn"${rv ? '' : ' hidden'}>Código recebido. O saldo é liberado quando o administrador conferir o recebimento no banco. Você será avisado aqui e nas notificações.</p>` : '<p class="mut">O saldo é liberado automaticamente quando o provedor confirmar o pagamento.</p>'}</div></div>`;
   document.body.append(m);
-  const t0 = Date.now(), stop = () => { clearInterval(iv); m.remove(); route(); };
+  if (man) qrInto($('#qr', m), d.qr_code);
+  const open = man ? ['pending', 'review'] : ['pending'], t0 = Date.now(), stop = () => { clearInterval(iv); m.remove(); route(); };
   const iv = setInterval(async () => {
-    if (Date.now() - t0 > 12e5) return clearInterval(iv); // após 20 min o histórico passa a conferir sozinho
+    if (Date.now() - t0 > (man ? 36e5 : 12e5)) return clearInterval(iv); // depois disso o histórico e as notificações avisam
     try {
-      const s = await api('/deposits/' + d.id); if (s.status === 'pending') return;
+      const s = await api('/deposits/' + d.id); if (open.includes(s.status)) return;
       clearInterval(iv); me = await api('/me'); const ok = s.status === 'confirmed', st = $('#pst', m);
-      st.className = 'stbar ' + (ok ? 'ok' : 'no'); st.textContent = ok ? 'PAGAMENTO APROVADO' : s.status === 'review' ? 'EM ANÁLISE' : 'PAGAMENTO CANCELADO'; $('#pb', m).hidden = true;
+      st.className = 'stbar ' + (ok ? 'ok' : 'no'); st.textContent = ok ? 'PAGAMENTO APROVADO' : s.status === 'review' ? 'EM ANÁLISE' : man ? 'NÃO CONFIRMADO' : 'PAGAMENTO CANCELADO'; $('#pb', m).hidden = true;
       toast(ok ? `Pagamento aprovado! ${brl(s.amount_cents)} adicionados ao saldo.` : 'Pagamento não concluído', !ok); route();
     } catch {}
   }, 4000);
+  if (man) $('#sp', m).onclick = async () => {
+    try {
+      await api(`/deposits/${d.id}/proof`, { method: 'POST', body: { code: $('#e2e', m).value } });
+      $('#pf', m).hidden = true; $('#pn', m).hidden = false; $('#pst', m).textContent = 'EM ANÁLISE'; toast('Código enviado. Aguarde a conferência do administrador.');
+    } catch (e) { toast(e.message, true); }
+  };
   $('#cp', m).onclick = async () => { try { await navigator.clipboard.writeText(d.qr_code); toast('Código Pix copiado!'); } catch { const r = document.createRange(); r.selectNodeContents($('#pc', m)); getSelection().removeAllRanges(); getSelection().addRange(r); toast('Selecione o código e copie', true); } };
   $('#x', m).onclick = stop;
 }

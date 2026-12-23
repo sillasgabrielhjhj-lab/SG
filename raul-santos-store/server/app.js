@@ -2,7 +2,7 @@ import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, normalize, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError, sha, token, hashPw, checkPw, audit, str, int, limit, cardLike } from './lib.js';
-import { paymentProvider, cardIssuer, brcode } from './providers.js';
+import { paymentProvider, cardIssuer, brcode, pixCode, pixKey, pixText } from './providers.js';
 
 const PUB = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -17,6 +17,11 @@ export function createApp({ db, config }) {
   const MAX_CARDS = 10; // teto de cartões ativos + em emissão por cliente (antifraude)
   const rate = async (d = db) => Number(await setting(d, 'commission_percent', config.commissionPercent));
   const minPayout = async (d = db) => Number(await setting(d, 'min_payout_cents', config.minPayout));
+  // Pix direto (sem provedor): chave, nome e cidade do recebedor ficam no banco e são editados no painel admin (Config).
+  const pixCfg = async (d = db) => {
+    const m = Object.fromEntries((await d.all("SELECT key,value FROM settings WHERE key IN ('pix_key','pix_name','pix_city')")).map((r) => [r.key, r.value]));
+    return { key: m.pix_key || '', name: m.pix_name || 'RAUL SANTOS STORE', city: m.pix_city || 'BRASIL' };
+  };
 
   // ---------- núcleo financeiro (todas as escritas atômicas, em transação, com travas de linha) ----------
   async function ledger(d, userId, delta, type, refType, refId) {
@@ -46,7 +51,7 @@ export function createApp({ db, config }) {
     return t.get('SELECT * FROM deposits WHERE id=?', [depId]);
   });
   async function reconcile(d) {
-    if (d.status !== 'pending' || !d.provider_ref || !pay.enabled) return d;
+    if (d.status !== 'pending' || d.provider !== 'mercadopago' || !d.provider_ref || !pay.enabled) return d;
     try { return await confirmDeposit(d.id, await pay.getPayment(d.provider_ref)); } catch { return d; }
   }
   const rid = (id) => 'PD-' + String(id).padStart(6, '0');
@@ -140,7 +145,10 @@ export function createApp({ db, config }) {
     await startSession(c, u.id); await audit(db, u.id, 'login.ok', null, c.ip); return pub(u);
   });
   R('POST', '/api/auth/logout', true, async (c) => { await db.run('DELETE FROM sessions WHERE token_hash=?', [sha(c.sess)]); c.headers['Set-Cookie'] = cookie('', 0); return { ok: true }; });
-  R('GET', '/api/me', true, (c) => ({ ...pub(c.user), payments_enabled: pay.enabled, cards_enabled: issuer.enabled }));
+  R('GET', '/api/me', true, async (c) => { // pix_mode: auto = provedor confirma sozinho; manual = Pix direto na chave do dono (admin confirma); null = recarga desligada
+    const px = pay.enabled ? '' : (await pixCfg()).key;
+    return { ...pub(c.user), payments_enabled: pay.enabled || !!px, pix_mode: pay.enabled ? 'auto' : px ? 'manual' : null, cards_enabled: issuer.enabled };
+  });
   R('PATCH', '/api/me', true, async (c) => { await db.run('UPDATE users SET name=? WHERE id=?', [str(c.body.name, 2, 80, 'Nome'), c.user.id]); return { ok: true }; });
   R('POST', '/api/me/password', true, async (c) => {
     await limit(db, 'pw' + c.user.id, 5, 36e5);
@@ -223,14 +231,20 @@ export function createApp({ db, config }) {
   // ---------- recarga ----------
   R('POST', '/api/deposits', true, async (c) => {
     if (c.user.status !== 'active') throw new HttpError(403, 'Conta bloqueada');
-    if (!pay.enabled) throw new HttpError(503, 'Provedor de pagamentos não configurado');
+    const px = pay.enabled ? null : await pixCfg();
+    if (!pay.enabled && !px.key) throw new HttpError(503, 'Provedor de pagamentos não configurado');
     await limit(db, 'dep' + c.user.id, 10, 36e5);
     const amount = int(c.body.amount_cents, config.minDeposit, config.maxDeposit, 'Valor'), key = str(c.headers_in['idempotency-key'] || '', 8, 80, 'Idempotency-Key');
-    const ins = await db.get("INSERT INTO deposits(user_id,amount_cents,provider,client_key) VALUES(?,?,'mercadopago',?) ON CONFLICT(user_id,client_key) DO NOTHING RETURNING id", [c.user.id, amount, key]);
+    const ins = await db.get('INSERT INTO deposits(user_id,amount_cents,provider,client_key) VALUES(?,?,?,?) ON CONFLICT(user_id,client_key) DO NOTHING RETURNING id', [c.user.id, amount, px ? 'pix_direto' : 'mercadopago', key]);
     if (!ins) { // mesma chave de idempotência: devolve o depósito já criado, sem gerar outro Pix
       const ex = await db.get('SELECT * FROM deposits WHERE user_id=? AND client_key=?', [c.user.id, key]);
-      if (ex.status === 'pending' && !ex.provider_ref) throw new HttpError(409, 'Pagamento em processamento. Tente novamente em instantes.');
+      if (ex.status === 'pending' && !ex.qr_code) throw new HttpError(409, 'Pagamento em processamento. Tente novamente em instantes.');
       return ex;
+    }
+    if (px) { // Pix direto: o código é gerado aqui com a chave do dono. Abrir o QR ou dizer que pagou NÃO credita: só o admin, ao conferir o recebimento no banco.
+      await db.run('UPDATE deposits SET qr_code=? WHERE id=?', [pixCode({ ...px, cents: amount, txid: 'RS' + ins.id }), ins.id]);
+      await audit(db, c.user.id, 'deposit.created', { id: ins.id, amount, mode: 'direto' }, c.ip);
+      return db.get('SELECT * FROM deposits WHERE id=?', [ins.id]);
     }
     try {
       const r = await pay.createPix({ amountCents: amount, description: 'Recarga RAUL SANTOS STORE', email: c.user.email, reference: ins.id, idempotencyKey: `dep-${ins.id}` });
@@ -244,13 +258,27 @@ export function createApp({ db, config }) {
     return db.get('SELECT * FROM deposits WHERE id=?', [ins.id]);
   });
   R('GET', '/api/deposits', true, async (c) => { // ao abrir o histórico, confere no provedor até 3 recargas pendentes (cobre webhook atrasado)
-    for (const p of await db.all("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider_ref IS NOT NULL ORDER BY id DESC LIMIT 3", [c.user.id])) await reconcile(p);
+    for (const p of await db.all("SELECT * FROM deposits WHERE user_id=? AND status='pending' AND provider='mercadopago' AND provider_ref IS NOT NULL ORDER BY id DESC LIMIT 3", [c.user.id])) await reconcile(p);
     return db.all('SELECT id,amount_cents,provider,provider_ref,status,created_at,confirmed_at FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT 100', [c.user.id]);
   });
   R('GET', '/api/deposits/:id', true, async (c) => {
     const d = await db.get('SELECT * FROM deposits WHERE id=? AND user_id=?', [c.params.id, c.user.id]);
     if (!d) throw new HttpError(404, 'Depósito não encontrado');
     return reconcile(d);
+  });
+  // Pix direto: o cliente informa o "ID da transação" (E2E) do comprovante. Isso NÃO credita: só coloca a recarga em análise para o admin conferir no banco.
+  R('POST', '/api/deposits/:id/proof', true, (c) => {
+    const code = String(c.body.code ?? '').replace(/\s/g, '').toUpperCase();
+    if (!/^E[0-9A-Z]{31}$/.test(code)) throw new HttpError(400, 'Código inválido. Copie o "ID da transação" do comprovante (32 caracteres, começa com E).');
+    return db.tx(async (t) => {
+      const d = await t.get('SELECT * FROM deposits WHERE id=? AND user_id=? FOR UPDATE', [Number(c.params.id), c.user.id]);
+      if (!d) throw new HttpError(404, 'Depósito não encontrado');
+      if (d.provider !== 'pix_direto' || d.status !== 'pending') throw new HttpError(409, 'Esta recarga não aceita comprovante');
+      try { await t.run("UPDATE deposits SET provider_ref=?,status='review' WHERE id=?", [code, d.id]); }
+      catch (e) { throw e.code === '23505' ? new HttpError(409, 'Este código de transação já foi usado em outra recarga') : e; } // provider_ref é UNIQUE: o mesmo comprovante não vale duas vezes
+      await audit(t, c.user.id, 'deposit.proof', { id: d.id, code }, c.ip);
+      return t.get('SELECT * FROM deposits WHERE id=?', [d.id]);
+    });
   });
   R('POST', '/api/webhooks/mercadopago', false, async (c) => {
     if (!pay.enabled) throw new HttpError(503, 'Não configurado');
@@ -371,6 +399,24 @@ export function createApp({ db, config }) {
     await safeFulfil(id); await audit(db, c.user.id, 'admin.order_retry', { id }, c.ip); return cardOrder(id);
   });
   A('GET', '/api/admin/deposits', list('SELECT d.id,d.user_id,d.amount_cents,d.provider,d.status,d.provider_ref,d.created_at,d.confirmed_at,u.email FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC LIMIT 300'));
+  // Pix direto: o admin confere o recebimento no app do banco e confirma (credita uma única vez, via ledger) ou recusa.
+  A('PATCH', '/api/admin/deposits/:id', (c) => db.tx(async (t) => {
+    const st = c.body.status; if (!['confirmed', 'failed'].includes(st)) throw new HttpError(400, 'Status inválido');
+    const d = await t.get('SELECT * FROM deposits WHERE id=? FOR UPDATE', [Number(c.params.id)]);
+    if (!d) throw new HttpError(404, 'Recarga não encontrada');
+    if (d.provider !== 'pix_direto' || !['pending', 'review'].includes(d.status)) throw new HttpError(409, 'Recarga não está aguardando conferência');
+    const n = 'RS-' + String(d.id).padStart(6, '0');
+    if (st === 'confirmed') {
+      await t.run("UPDATE deposits SET status='confirmed',confirmed_at=now() WHERE id=?", [d.id]);
+      await ledger(t, d.user_id, d.amount_cents, 'deposit', 'deposit', d.id);
+      await notify(t, d.user_id, `Recarga ${n} aprovada`, `${money(d.amount_cents)} adicionados ao seu saldo.`, null);
+    } else {
+      await t.run("UPDATE deposits SET status='failed' WHERE id=?", [d.id]);
+      await notify(t, d.user_id, `Recarga ${n} não confirmada`, 'Não localizamos o pagamento. Se você pagou, fale com o suporte.', null);
+    }
+    await audit(t, c.user.id, st === 'confirmed' ? 'admin.deposit_confirm' : 'admin.deposit_reject', { id: d.id, amount: d.amount_cents }, c.ip);
+    return t.get('SELECT id,status,confirmed_at FROM deposits WHERE id=?', [d.id]);
+  }));
   A('GET', '/api/admin/deposit-stats', () => db.get(`SELECT COALESCE(SUM(amount_cents) FILTER (WHERE status='confirmed'),0)::bigint AS received, COUNT(*) FILTER (WHERE status='confirmed')::int AS approved,
     COUNT(*) FILTER (WHERE status='pending')::int AS pending, COALESCE(SUM(amount_cents) FILTER (WHERE status='pending'),0)::bigint AS pending_cents, COUNT(*) FILTER (WHERE status='failed')::int AS cancelled, COUNT(*) FILTER (WHERE status='review')::int AS review FROM deposits`));
   A('GET', '/api/admin/payouts', list('SELECT p.*,u.email FROM payouts p JOIN users u ON u.id=p.affiliate_id ORDER BY p.id DESC LIMIT 300'));
@@ -391,12 +437,15 @@ export function createApp({ db, config }) {
     await db.run('UPDATE cards SET status=? WHERE id=?', [c.body.status, k.id]); await audit(db, c.user.id, 'admin.card_status', { id: k.id, status: c.body.status }, c.ip); return { ok: true };
   });
   A('GET', '/api/admin/logs', list('SELECT a.id,a.action,a.details,a.ip,a.created_at,u.email FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 300'));
-  A('GET', '/api/admin/settings', async () => ({ commission_percent: await rate(), min_payout_cents: await minPayout() }));
+  A('GET', '/api/admin/settings', async () => { const px = await pixCfg(); return { commission_percent: await rate(), min_payout_cents: await minPayout(), pix_key: px.key, pix_name: px.name, pix_city: px.city }; });
   A('PUT', '/api/admin/settings', async (c) => {
     const pc = Number(c.body.commission_percent), mp = Number(c.body.min_payout_cents);
     if (!(pc >= 0 && pc <= 50) || !Number.isInteger(mp) || mp < 0) throw new HttpError(400, 'Valores inválidos');
+    const pk = c.body.pix_key === undefined ? undefined : String(c.body.pix_key).trim(), key = pk ? pixKey(pk) : ''; // pix_key ausente = não mexe; vazio = desliga o Pix direto
+    if (pk && !key) throw new HttpError(400, 'Chave Pix inválida (use aleatória, e-mail, +55 celular, CPF ou CNPJ)');
     const sql = 'INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value';
     await db.run(sql, ['commission_percent', String(pc)]); await db.run(sql, ['min_payout_cents', String(mp)]);
+    if (pk !== undefined) { await db.run(sql, ['pix_key', key]); await db.run(sql, ['pix_name', pixText(c.body.pix_name, 25, 'RAUL SANTOS STORE')]); await db.run(sql, ['pix_city', pixText(c.body.pix_city, 15, 'BRASIL')]); }
     await audit(db, c.user.id, 'admin.settings', c.body, c.ip); return { ok: true };
   });
 

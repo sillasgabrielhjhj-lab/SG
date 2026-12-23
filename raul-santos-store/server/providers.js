@@ -19,6 +19,22 @@ export function brcode(code) {
   const acc = tlv(Buffer.from(t['26'] || '')) || {};
   return { crcOk: crc.toString(16).toUpperCase().padStart(4, '0') === t['63'].toUpperCase(), key: acc['01'] || null, amountCents: t['54'] ? Math.round(parseFloat(t['54']) * 100) : null };
 }
+// Pix direto na chave do dono (sem provedor): BR Code estático com valor fixo. Só gera o código de pagamento; quem confirma o recebimento é o admin.
+const tl = (id, v) => id + String(v.length).padStart(2, '0') + v;
+export function pixCode({ key, name, city, cents, txid }) {
+  const p = tl('00', '01') + tl('26', tl('00', 'br.gov.bcb.pix') + tl('01', key)) + tl('52', '0000') + tl('53', '986') + tl('54', (cents / 100).toFixed(2)) + tl('58', 'BR') + tl('59', name) + tl('60', city) + tl('62', tl('05', txid)) + '6304';
+  let crc = 0xffff; for (const ch of Buffer.from(p)) { crc ^= ch << 8; for (let k = 0; k < 8; k++) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff; }
+  return p + crc.toString(16).toUpperCase().padStart(4, '0');
+}
+// Chave Pix aceita: aleatória (UUID), e-mail, celular (+55...), CPF ou CNPJ. Devolve a chave normalizada ou null.
+export function pixKey(v) {
+  const s = String(v ?? '').trim(), d = s.replace(/[.\-/\s]/g, '');
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) return s.toLowerCase();
+  if (s.length <= 77 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s)) return s.toLowerCase();
+  if (/^\+55\d{10,11}$/.test(s)) return s;
+  return /^(\d{11}|\d{14})$/.test(d) ? d : null;
+}
+export const pixText = (s, max, def) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9 ]/g, '').trim().slice(0, max) || def;
 // Pagamentos: Mercado Pago (Pix). Sem MP_ACCESS_TOKEN a recarga fica indisponível (nada é simulado).
 export function paymentProvider(cfg) {
   const { token, webhookSecret, apiBase } = cfg.mp;
