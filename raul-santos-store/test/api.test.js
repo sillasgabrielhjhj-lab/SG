@@ -8,7 +8,7 @@ import { createApp } from '../server/app.js';
 import { loadConfig, bootstrapAdmin } from '../server/config.js';
 
 // Doubles de teste dos serviços externos (provedor Pix e emissor). Só existem aqui, nunca no produto.
-const PIXKEY = '9ee12be2-36d8-4f92-b79d-3013919a06f2'; let pixMode = 'ok'; // pixMode: ok | wrongkey | wrongamount | badcrc | nocode
+const PIXKEY = '11111111-2222-4333-8444-555555555555'; let pixMode = 'ok'; // pixMode: ok | wrongkey | wrongamount | badcrc | nocode
 const crc16 = (x) => { let c = 0xffff; for (const ch of Buffer.from(x)) { c ^= ch << 8; for (let k = 0; k < 8; k++) c = c & 0x8000 ? ((c << 1) ^ 0x1021) & 0xffff : (c << 1) & 0xffff; } return c.toString(16).toUpperCase().padStart(4, '0'); };
 const tl = (id, v) => id + String(v.length).padStart(2, '0') + v;
 const br = (key, amount) => { const q = tl('00', '01') + tl('26', tl('00', 'br.gov.bcb.pix') + tl('01', key)) + tl('52', '0000') + tl('53', '986') + tl('54', amount.toFixed(2)) + tl('58', 'BR') + tl('59', 'RAUL SANTOS STORE') + tl('60', 'SAO PAULO') + tl('62', tl('05', '***')) + '6304'; return q + crc16(q); };

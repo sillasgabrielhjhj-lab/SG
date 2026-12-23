@@ -216,7 +216,7 @@ export function createApp({ db, config }) {
       const r = await pay.createPix({ amountCents: amount, description: 'Recarga RAUL SANTOS STORE', email: c.user.email, reference: ins.id, idempotencyKey: `dep-${ins.id}` });
       const bc = brcode(r.qr); // nunca mostramos um código que não seja íntegro, do valor pedido e da chave de recebimento configurada
       const bad = !bc || !bc.crcOk ? 'codigo_invalido' : bc.amountCents !== null && bc.amountCents !== amount ? 'valor_divergente'
-        : config.pixKey && config.pixKeyCheck && bc.key && bc.key.toLowerCase() !== config.pixKey.toLowerCase() ? 'chave_divergente' : null;
+        : config.pixKey && bc.key && bc.key.toLowerCase() !== config.pixKey.toLowerCase() ? 'chave_divergente' : null;
       if (bad) { await db.run("UPDATE deposits SET status='failed',provider_ref=? WHERE id=?", [r.ref, ins.id]); await audit(db, c.user.id, 'deposit.invalid_code', { id: ins.id, reason: bad, key_in_code: bc?.key ?? null }, c.ip); throw new HttpError(502, 'Não foi possível gerar o Pix agora. Tente novamente mais tarde.'); }
       await db.run('UPDATE deposits SET provider_ref=?,qr_code=?,qr_code_base64=?,expires_at=? WHERE id=?', [r.ref, r.qr, r.qrBase64 ?? null, r.expiresAt ?? null, ins.id]);
     } catch (e) { await db.run("UPDATE deposits SET status='failed' WHERE id=? AND status='pending'", [ins.id]); throw e; }
