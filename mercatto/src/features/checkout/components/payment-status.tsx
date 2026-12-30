@@ -21,7 +21,7 @@ type Payment = { id: string; status: string; method: "PIX" | "CREDIT_CARD"; amou
  * (somente do próprio usuário) e, no gateway dev, botões que disparam o MESMO
  * webhook assinado usado em produção.
  */
-export function PaymentStatus({ checkoutId, status: initialStatus, payment, expiresAt, totalCents, gateway }: { checkoutId: string; status: string; payment: Payment | null; expiresAt: string; totalCents: number; gateway: { name: string; isSandbox: boolean; publicKey: string | null } }) {
+export function PaymentStatus({ checkoutId, status: initialStatus, payment, expiresAt, totalCents, gateway }: { checkoutId: string; status: string; payment: Payment | null; expiresAt: string; totalCents: number; gateway: { name: string; isSandbox: boolean; publicKey: string | null; hostedCheckout: boolean } }) {
   const router = useRouter();
   const toast = useToast();
   const [status, setStatus] = useState(initialStatus);
@@ -86,7 +86,9 @@ export function PaymentStatus({ checkoutId, status: initialStatus, payment, expi
         </Alert>
       ) : null}
 
-      {payment?.method === "PIX" && !failed ? (
+      {gateway.hostedCheckout && payment && !failed && paymentStatus !== "PAID" ? <HostedPaymentAction key={payment.id} checkoutId={checkoutId} method={payment.method} /> : null}
+
+      {payment?.method === "PIX" && !failed && !gateway.hostedCheckout ? (
         <div className="grid gap-5 rounded-panel border border-line bg-surface p-5 sm:grid-cols-[240px_minmax(0,1fr)]">
           <div className="mx-auto flex flex-col items-center gap-2">
             {payment.pixQrCodeImage ? <Image src={payment.pixQrCodeImage} alt="QR Code para pagamento via PIX" width={240} height={240} unoptimized className="rounded-md border border-line" /> : <QrCode className="size-40 text-fg-subtle" aria-hidden />}
@@ -118,7 +120,7 @@ export function PaymentStatus({ checkoutId, status: initialStatus, payment, expi
         </div>
       ) : null}
 
-      {payment?.method === "CREDIT_CARD" && !failed && paymentStatus !== "PAID" ? (
+      {payment?.method === "CREDIT_CARD" && !failed && paymentStatus !== "PAID" && !gateway.hostedCheckout ? (
         gateway.name === "stripe" && paymentStatus === "PENDING" ? (
           <StripePaymentAction key={payment.id} checkoutId={checkoutId} publicKey={gateway.publicKey} onDone={refreshStatus} />
         ) : (
@@ -146,7 +148,7 @@ export function PaymentStatus({ checkoutId, status: initialStatus, payment, expi
               Outro cartão
             </Button>
           </div>
-          {retryMethod === "CREDIT_CARD" ? <CardTokenizer gateway={gateway.name} publicKey={gateway.publicKey} amountCents={totalCents} onToken={setCard} /> : null}
+          {retryMethod === "CREDIT_CARD" && !gateway.hostedCheckout ? <CardTokenizer gateway={gateway.name} publicKey={gateway.publicKey} amountCents={totalCents} onToken={setCard} /> : null}
           <Button
             loading={pending}
             className="self-start"
@@ -235,6 +237,11 @@ function StripePaymentAction({ checkoutId, publicKey, onDone }: { checkoutId: st
       setState("waiting");
       return;
     }
+    if (action.type !== "stripe_sdk") {
+      setState("error");
+      setMessage("Ação de pagamento não suportada. Recarregue a página.");
+      return;
+    }
     const stripe = publicKey ? await getStripe(publicKey).catch(() => null) : null;
     if (!stripe) {
       setState("error");
@@ -296,6 +303,82 @@ function StripePaymentAction({ checkoutId, publicKey, onDone }: { checkoutId: st
           {state === "working" ? "Se o seu banco pedir, confirme a compra na janela que vai abrir…" : "Aguardando a confirmação da operadora…"}
         </p>
       )}
+    </div>
+  );
+}
+
+/**
+ * Pagamento em página hospedada (Nerix): o comprador conclui o Pix ou o cartão na
+ * página segura do gateway. O botão usa o link ativo deste pagamento; a confirmação
+ * chega pelo webhook e o acompanhamento de status segue no PaymentStatus.
+ */
+function HostedPaymentAction({ checkoutId, method }: { checkoutId: string; method: "PIX" | "CREDIT_CARD" }) {
+  const [state, setState] = useState<"loading" | "ready" | "unavailable" | "error">("loading");
+  const [url, setUrl] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    void getPaymentClientActionAction({ checkoutId }).then((res) => {
+      if (!active) return;
+      if (!res.ok) {
+        setMessage(res.error);
+        setState("error");
+        return;
+      }
+      const action = res.data;
+      if (action?.type !== "redirect") {
+        setState("unavailable");
+        return;
+      }
+      setUrl(action.url);
+      setState("ready");
+    });
+    return () => {
+      active = false;
+    };
+  }, [checkoutId, attempt]);
+
+  if (state === "loading") {
+    return (
+      <div className="flex items-center gap-2 rounded-panel border border-line bg-surface p-5 text-sm text-fg-muted" aria-live="polite">
+        <RefreshCw className="size-4 animate-spin" aria-hidden /> Preparando o pagamento seguro…
+      </div>
+    );
+  }
+
+  if (state === "ready" && url) {
+    return (
+      <div className="flex flex-col gap-3 rounded-panel border border-line bg-surface p-5">
+        <p className="flex items-center gap-2 text-base font-bold">
+          <ShieldCheck className="size-5 text-brand-700" aria-hidden /> {method === "PIX" ? "Pague com Pix na página segura" : "Pague com cartão na página segura"}
+        </p>
+        <p className="text-sm text-fg-muted">
+          {method === "PIX" ? "Você vai para a página de pagamento, onde aparecem o QR Code e o código Pix." : "Você informa o cartão na página de pagamento e escolhe as parcelas disponíveis."} O pedido é confirmado automaticamente após o pagamento.
+        </p>
+        <ButtonLink href={url} className="self-start" rightIcon={<ExternalLink className="size-4" aria-hidden />}>
+          Ir para o pagamento
+        </ButtonLink>
+        <p className="text-xs text-fg-subtle">Se você fechar a página de pagamento, pode voltar por este botão enquanto o prazo estiver valendo.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-3 rounded-panel border border-line bg-surface p-5">
+      <Alert tone="warning">{message ?? "Este pagamento não está mais disponível. Cancele a compra e faça um novo pedido."}</Alert>
+      <Button
+        className="self-start"
+        variant="outline"
+        onClick={() => {
+          setState("loading");
+          setMessage(null);
+          setAttempt((n) => n + 1);
+        }}
+      >
+        Tentar novamente
+      </Button>
     </div>
   );
 }

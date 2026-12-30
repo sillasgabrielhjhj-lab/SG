@@ -21,7 +21,7 @@ export async function getCheckoutPageData(userId: string) {
     installmentConfig: effectiveInstallmentConfig(settings),
     pixDiscountPercent: settings.pixDiscountPercent,
     reservationMinutes: settings.orderReservationMinutes,
-    gateway: gateway ? { name: gateway.name, isSandbox: gateway.isSandbox, supportsMethods: gateway.supportsMethods, publicKey: gateway.publicKey ?? null } : null,
+    gateway: gateway ? { name: gateway.name, isSandbox: gateway.isSandbox, supportsMethods: gateway.supportsMethods, publicKey: gateway.publicKey ?? null, hostedCheckout: gateway.hostedCheckout === true } : null,
   };
 }
 
@@ -69,7 +69,7 @@ export async function getCheckoutForPayment(userId: string, checkoutId: string) 
     checkout = (await getCheckoutForPayment(userId, checkoutId)) as typeof checkout;
   }
   const { gateway, configError } = tryGetPaymentGateway();
-  return { ...checkout, currentPayment: checkout.payments[0] ?? null, configError, gateway: gateway ? { name: gateway.name, isSandbox: gateway.isSandbox, publicKey: gateway.publicKey ?? null } : null };
+  return { ...checkout, currentPayment: checkout.payments[0] ?? null, configError, gateway: gateway ? { name: gateway.name, isSandbox: gateway.isSandbox, publicKey: gateway.publicKey ?? null, hostedCheckout: gateway.hostedCheckout === true } : null };
 }
 
 export type CheckoutPaymentData = Awaited<ReturnType<typeof getCheckoutForPayment>>;
