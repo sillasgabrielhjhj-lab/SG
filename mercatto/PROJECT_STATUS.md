@@ -69,6 +69,7 @@ Deploy na Vercel (ver `docs/DEPLOY.md`) e itens de "PENDENTE / PRÓXIMOS PASSOS"
 |---|---|---|
 | PostgreSQL de produção (Neon/Supabase/Prisma Postgres) | `DATABASE_URL` | necessário para deploy |
 | Gateway de pagamento (Stripe escolhido; Mercado Pago disponível) | `PAYMENT_PROVIDER=stripe`, `STRIPE_*` | adapter implementado e testado (unitário + build); validar no modo de teste da Stripe antes de ativar as chaves de produção |
+| Gateway Nerix (links de pagamento: Pix e cartão na página segura do Nerix) | `PAYMENT_PROVIDER=nerix`, `NERIX_API_KEY` (chave da loja), `NERIX_WEBHOOK_SECRET` | adapter implementado e testado (unitário: assinatura, mapeamentos, criação do link, confirmação pela API). Falta: validar com um link real (endpoint de desativação e webhook `payment_link.paid` em produção); estorno é feito no painel do Nerix |
 | E-mail transacional (Resend) | `EMAIL_PROVIDER`, `RESEND_API_KEY`, `EMAIL_FROM` | adapter implementado |
 | Armazenamento de imagens (Vercel Blob) | `STORAGE_PROVIDER`, `BLOB_READ_WRITE_TOKEN` | adapter implementado |
 | Frete (Melhor Envio) — opcional | `SHIPPING_PROVIDER`, `MELHORENVIO_TOKEN` | tabela própria funciona sem terceiros |

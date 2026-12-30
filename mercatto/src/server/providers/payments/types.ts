@@ -8,6 +8,7 @@
  *    disparando o MESMO fluxo de webhook assinado usado em produção.
  *  - "mercadopago": integração real via API REST (requer credenciais).
  *  - "stripe": integração real via API REST (PaymentIntents: PIX e cartão).
+ *  - "nerix": links de pagamento hospedados (PIX e cartão na página segura do Nerix).
  */
 export type PaymentMethodCode = "PIX" | "CREDIT_CARD";
 
@@ -34,6 +35,8 @@ export type CreatePaymentInput = {
   issuerId?: string | null;
   expiresAt: Date;
   notificationUrl: string;
+  /** Para onde o comprador volta após pagar (gateways com página hospedada). Somente https. */
+  returnUrl?: string | null;
 };
 
 export type GatewayPaymentStatus = "PENDING" | "AUTHORIZED" | "PAID" | "FAILED" | "CANCELLED" | "EXPIRED" | "REFUNDED" | "PARTIALLY_REFUNDED";
@@ -80,7 +83,9 @@ export type RefundResult = { providerRefundId: string; status: "PENDING" | "SUCC
 export type ClientPaymentAction =
   | { type: "stripe_sdk"; clientSecret: string }
   /** Somente em modo de teste: página do gateway que simula o pagamento do PIX. */
-  | { type: "pix_test_page"; url: string };
+  | { type: "pix_test_page"; url: string }
+  /** Página hospedada do gateway (ex.: Nerix): o comprador conclui o pagamento lá. */
+  | { type: "redirect"; url: string };
 
 export interface PaymentGateway {
   readonly name: string;
@@ -89,6 +94,13 @@ export interface PaymentGateway {
   readonly supportsMethods: PaymentMethodCode[];
   /** Menor valor que o processador aceita cobrar (centavos); abaixo disso o checkout avisa antes de criar o pedido. */
   readonly minAmountCents?: number;
+  /** Maior valor aceito em uma cobrança (centavos), quando o processador tem teto (ex.: Nerix, R$ 10.000,00 por link). */
+  readonly maxAmountCents?: number;
+  /**
+   * true quando o comprador informa os dados de pagamento na página do próprio
+   * gateway (link de pagamento): o checkout não coleta o cartão no site.
+   */
+  readonly hostedCheckout?: boolean;
   /** Chave pública usada pelo formulário de cartão no navegador (quando aplicável). */
   readonly publicKey?: string | null;
   /** Ação pendente no navegador para um pagamento (somente gateways que exigem). */

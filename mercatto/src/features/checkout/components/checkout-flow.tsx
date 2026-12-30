@@ -57,7 +57,7 @@ export function CheckoutFlow({
   installmentConfig: InstallmentConfig;
   pixDiscountPercent: number;
   reservationMinutes: number;
-  gateway: { name: string; isSandbox: boolean; supportsMethods: ("PIX" | "CREDIT_CARD")[]; publicKey: string | null };
+  gateway: { name: string; isSandbox: boolean; supportsMethods: ("PIX" | "CREDIT_CARD")[]; publicKey: string | null; hostedCheckout: boolean };
 }) {
   const router = useRouter();
   const toast = useToast();
@@ -136,7 +136,7 @@ export function CheckoutFlow({
       trackEvent("add_shipping_info", { value: estimatedTotal / 100 });
     }
     if (step === 3) {
-      if (method === "CREDIT_CARD" && !card) return setError("Informe os dados do cartão.");
+      if (method === "CREDIT_CARD" && !gateway.hostedCheckout && !card) return setError("Informe os dados do cartão.");
       trackEvent("add_payment_info", { payment_type: method, value: estimatedTotal / 100 });
     }
     setStep((s) => Math.min(4, s + 1));
@@ -313,9 +313,14 @@ export function CheckoutFlow({
                 <RadioCard name="method" checked={method === "PIX"} onChange={() => setMethod("PIX")} label="PIX" description={`Aprovação na hora. O código vale por ${reservationMinutes} minutos.${pixDiscountPercent ? ` ${pixDiscountPercent}% de desconto.` : ""}`} aside={<QrCode className="size-5 text-brand-700" aria-hidden />} />
               ) : null}
               {gateway.supportsMethods.includes("CREDIT_CARD") ? (
-                <RadioCard name="method" checked={method === "CREDIT_CARD"} onChange={() => setMethod("CREDIT_CARD")} label="Cartão de crédito" description={`Em até ${installmentConfig.interestFreeInstallments}x sem juros`} aside={<CreditCard className="size-5 text-brand-700" aria-hidden />} />
+                <RadioCard name="method" checked={method === "CREDIT_CARD"} onChange={() => setMethod("CREDIT_CARD")} label="Cartão de crédito" description={gateway.hostedCheckout ? "Você informa o cartão na página segura de pagamento." : `Em até ${installmentConfig.interestFreeInstallments}x sem juros`} aside={<CreditCard className="size-5 text-brand-700" aria-hidden />} />
               ) : null}
-              {method === "CREDIT_CARD" ? (
+              {method === "CREDIT_CARD" && gateway.hostedCheckout ? (
+                <p className="flex items-center gap-2 rounded-card border border-line bg-surface-muted p-4 text-sm text-fg-muted">
+                  <Lock className="size-4 shrink-0 text-brand-700" aria-hidden /> Ao finalizar, você vai para a página segura do pagamento. Lá você informa o cartão e escolhe as parcelas disponíveis.
+                </p>
+              ) : null}
+              {method === "CREDIT_CARD" && !gateway.hostedCheckout ? (
                 <div className="flex flex-col gap-3 rounded-card border border-line bg-surface-muted p-4">
                   <CardTokenizer gateway={gateway.name} publicKey={gateway.publicKey} amountCents={estimatedTotal} onToken={setCard} />
                   <Field label="Parcelamento">
@@ -331,7 +336,7 @@ export function CheckoutFlow({
               ) : null}
             </div>
           ) : step > 3 ? (
-            <p className="mt-1 text-sm text-fg-muted">{method === "PIX" ? "PIX" : `Cartão ${card?.label ?? ""} · ${installments}x`}</p>
+            <p className="mt-1 text-sm text-fg-muted">{method === "PIX" ? "PIX" : gateway.hostedCheckout ? "Cartão (página segura de pagamento)" : `Cartão ${card?.label ?? ""} · ${installments}x`}</p>
           ) : null}
         </section>
 
@@ -397,7 +402,7 @@ export function CheckoutFlow({
             </Button>
           ) : (
             <Button size="lg" onClick={placeOrder} loading={pending} loadingText="Finalizando…" disabled={!review} leftIcon={<Lock className="size-4" />}>
-              {method === "PIX" ? "Gerar PIX e finalizar" : "Pagar e finalizar"}
+              {gateway.hostedCheckout ? "Ir para o pagamento seguro" : method === "PIX" ? "Gerar PIX e finalizar" : "Pagar e finalizar"}
             </Button>
           )}
         </div>
@@ -441,7 +446,7 @@ export function CheckoutFlow({
               <dt className="font-bold">Total</dt>
               <dd className="text-xl font-extrabold tabular">{formatBRL(review?.totals.totalCents ?? cart.totals.totalCents)}</dd>
             </div>
-            {method === "CREDIT_CARD" && review && review.installments.count > 1 ? (
+            {method === "CREDIT_CARD" && !gateway.hostedCheckout && review && review.installments.count > 1 ? (
               <p className="text-right text-xs text-fg-muted">
                 {review.installments.count}x de {formatBRL(review.installments.installmentCents)} {review.installments.interestFree ? "sem juros" : `(total ${formatBRL(review.installments.totalCents)})`}
               </p>

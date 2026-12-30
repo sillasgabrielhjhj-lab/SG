@@ -115,6 +115,11 @@ export async function buildCheckoutQuote(userId: string, input: Pick<CheckoutInp
   if (totals.totalCents < minCharge) {
     throw new AppError("UNPROCESSABLE", `O valor mínimo para pagamento é ${formatBRL(minCharge)}. Adicione mais itens ao carrinho para continuar.`);
   }
+  // Teto do processador por cobrança (ex.: Nerix, R$ 10.000,00 por link): avisa antes de criar o pedido.
+  const maxCharge = tryGetPaymentGateway().gateway?.maxAmountCents;
+  if (maxCharge !== undefined && totals.totalCents > maxCharge) {
+    throw new AppError("UNPROCESSABLE", `O valor máximo para pagamento de uma vez é ${formatBRL(maxCharge)}. Separe a compra em pedidos menores.`);
+  }
 
   // Distribui descontos por loja (sem perder centavos).
   const groups = [...groupByStore(lines)];
@@ -171,7 +176,7 @@ export async function createCheckout(userId: string, input: CheckoutInput) {
 
   const gateway = getPaymentGateway();
   if (!gateway.supportsMethods.includes(input.paymentMethod)) throw new AppError("VALIDATION", "Forma de pagamento indisponível.");
-  if (input.paymentMethod === "CREDIT_CARD" && !input.cardToken) throw new AppError("VALIDATION", "Dados do cartão incompletos.", { fieldErrors: { cardToken: ["Informe o cartão"] } });
+  if (input.paymentMethod === "CREDIT_CARD" && !gateway.hostedCheckout && !input.cardToken) throw new AppError("VALIDATION", "Dados do cartão incompletos.", { fieldErrors: { cardToken: ["Informe o cartão"] } });
 
   const user = await db.user.findUnique({ where: { id: userId }, select: { id: true, name: true, email: true, cpf: true, phone: true, status: true } });
   if (!user || user.status !== "ACTIVE") throw new AppError("FORBIDDEN", "Conta indisponível para compras.");
@@ -384,6 +389,7 @@ export async function startPayment(
       issuerId: card.cardIssuerId ?? null,
       expiresAt: checkout.expiresAt,
       notificationUrl: `${env.APP_URL}/api/webhooks/payments/${getPaymentGateway().name}`,
+      returnUrl: `${env.APP_URL}/checkout/pagamento/${checkoutId}`,
     });
     await db.payment.update({
       where: { id: payment.id },
@@ -417,7 +423,7 @@ export async function startPayment(
 export async function retryPayment(userId: string, checkoutId: string, input: { method: "PIX" | "CREDIT_CARD"; installments: number; cardToken?: string; cardPaymentMethodId?: string; cardIssuerId?: string }) {
   const checkout = await db.checkout.findFirst({ where: { id: checkoutId, userId }, select: { id: true, payments: { where: { status: { in: ["PENDING", "AUTHORIZED"] } }, select: { id: true, method: true } } } });
   if (!checkout) throw notFound("Compra não encontrada.");
-  if (input.method === "CREDIT_CARD" && !input.cardToken) throw new AppError("VALIDATION", "Dados do cartão incompletos.");
+  if (input.method === "CREDIT_CARD" && !getPaymentGateway().hostedCheckout && !input.cardToken) throw new AppError("VALIDATION", "Dados do cartão incompletos.");
   const pendingSame = checkout.payments.find((p) => p.method === input.method && input.method === "PIX");
   if (pendingSame) return { paymentId: pendingSame.id, status: "PENDING" as const };
   return startPayment(checkoutId, input, { method: input.method, installments: input.method === "PIX" ? 1 : input.installments });

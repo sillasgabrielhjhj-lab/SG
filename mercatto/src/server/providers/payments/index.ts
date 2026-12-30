@@ -4,6 +4,7 @@ import { logger } from "@/server/observability/logger";
 import { ProviderConfigurationError } from "@/server/providers/errors";
 import { DevPaymentGateway } from "@/server/providers/payments/dev";
 import { MercadoPagoGateway } from "@/server/providers/payments/mercadopago";
+import { NerixGateway } from "@/server/providers/payments/nerix";
 import { StripeGateway } from "@/server/providers/payments/stripe";
 import type { PaymentGateway } from "@/server/providers/payments/types";
 
@@ -23,6 +24,9 @@ export function getPaymentGateway(): PaymentGateway {
         webhookSecret: env.STRIPE_WEBHOOK_SECRET ?? null,
         pixEnabled: env.STRIPE_PIX_ENABLED,
       });
+      break;
+    case "nerix":
+      instance = new NerixGateway({ apiKey: env.NERIX_API_KEY ?? "", webhookSecret: env.NERIX_WEBHOOK_SECRET ?? null });
       break;
     default:
       instance = new DevPaymentGateway();
@@ -54,6 +58,7 @@ export function tryGetPaymentGateway(): { gateway: PaymentGateway; configError: 
  */
 export function isSandboxPayments(): boolean {
   if (env.PAYMENT_PROVIDER === "dev") return true;
+  if (env.PAYMENT_PROVIDER === "nerix") return false;
   if (env.PAYMENT_PROVIDER === "stripe") return !/^(sk|rk)_live_/.test((env.STRIPE_SECRET_KEY ?? "").trim());
   return (env.MERCADOPAGO_ACCESS_TOKEN ?? "").startsWith("TEST-");
 }
@@ -61,12 +66,13 @@ export function isSandboxPayments(): boolean {
 /**
  * Quem calcula os juros do parcelamento no cartão:
  *  - "app":     a Mercatto aplica a Tabela Price da configuração (gateway dev);
- *  - "gateway": o gateway cobra conforme a conta (Mercado Pago) — envia-se o valor base;
+ *  - "gateway": o gateway cobra conforme a conta (Mercado Pago; Nerix, na página do
+ *               link) — envia-se o valor base;
  *  - "none":    sem juros para o comprador (parcelado lojista da Stripe) — todas
  *               as parcelas são exibidas e cobradas pelo valor base.
  */
 export function installmentInterestPolicy(): "app" | "gateway" | "none" {
   if (env.PAYMENT_PROVIDER === "stripe") return "none";
-  if (env.PAYMENT_PROVIDER === "mercadopago") return "gateway";
+  if (env.PAYMENT_PROVIDER === "mercadopago" || env.PAYMENT_PROVIDER === "nerix") return "gateway";
   return "app";
 }
